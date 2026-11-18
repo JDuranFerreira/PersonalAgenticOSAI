@@ -59,6 +59,24 @@ if (-not (Test-Endpoint $AppUrl)) {
     -RedirectStandardError (Join-Path $LogRoot "vite-$stamp.err.log") | Out-Null
 }
 
+# Zazu's local voice service (Kokoro TTS + Whisper STT) on port 8765.
+# Local STT is the default transcription provider; start it if not running.
+$VoiceHealthUrl = "http://127.0.0.1:8765/health"
+$VoicePython = Join-Path $AgenticOSRoot "voice\.venv\Scripts\python.exe"
+$VoiceEntry = Join-Path $AgenticOSRoot "voice\server.py"
+if (-not (Test-Endpoint $VoiceHealthUrl)) {
+  if (-not (Test-Path $VoicePython)) { Write-Warning "voice/.venv missing - local TTS/STT unavailable (voice\server.py not started)." }
+  elseif (-not (Test-Path $VoiceEntry)) { Write-Warning "voice entry point not found: $VoiceEntry" }
+  else {
+    Start-Process -FilePath $VoicePython `
+      -ArgumentList @("`"$VoiceEntry`"") `
+      -WorkingDirectory (Join-Path $AgenticOSRoot "voice") `
+      -WindowStyle Hidden `
+      -RedirectStandardOutput (Join-Path $LogRoot "voice-$stamp.out.log") `
+      -RedirectStandardError (Join-Path $LogRoot "voice-$stamp.err.log") | Out-Null
+  }
+}
+
 if (-not (Wait-Endpoint $ServerUrl)) { throw "Agentic OS backend did not become ready at http://localhost:5175" }
 if (-not (Wait-Endpoint $SecurityAuditUrl)) { throw "Agentic OS backend is missing the GitHub security audit endpoint. Restart server/index.js." }
 if (-not (Wait-Endpoint $AppUrl)) { throw "Agentic OS web app did not become ready at $AppUrl" }

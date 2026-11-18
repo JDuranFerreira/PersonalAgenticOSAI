@@ -12,7 +12,7 @@
   justify-content: center;
   flex-shrink: 0;
   color: var(--cyan);
-  background: rgba(0, 243, 255, 0.08);
+  background: rgba(var(--accent-rgb), 0.08);
   border: 1px solid var(--cyan-dim);
   transition: var(--transition);
 }
@@ -25,8 +25,8 @@
 
 .agent-card .agent-avatar.muted {
   color: var(--text-muted);
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(var(--hairline-rgb),0.04);
+  border-color: rgba(var(--hairline-rgb),0.1);
 }
 
 /* ==========================================================================

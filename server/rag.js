@@ -15,7 +15,6 @@ import crypto from "crypto";
 import * as lancedb from "@lancedb/lancedb";
 
 const VAULT_ROOT = "C:\\AIAssistant\\AIAccess\\Vault";
-const MEMORY_FILE = "C:\\AIAssistant\\AIAccess\\Vault\\Notes\\zazu-memory.md";
 const RAG_DIR = "C:\\AIAssistant\\AgenticOS\\server\\rag-index";
 const MANIFEST_FILE = path.join(RAG_DIR, "manifest.json");
 const EMBED_MODEL = "nomic-embed-text";

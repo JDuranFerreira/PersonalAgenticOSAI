@@ -12,7 +12,7 @@
   gap: 18px;
   padding: 22px 28px;
   border-bottom: 1px solid var(--panel-border);
-  background: linear-gradient(110deg, rgba(0, 243, 255, 0.055), transparent 70%);
+  background: linear-gradient(110deg, rgba(var(--accent-rgb), 0.055), transparent 70%);
 }
 
 .security-title-group { display: flex; align-items: center; gap: 13px; }
@@ -24,9 +24,9 @@
   place-items: center;
   border: 1px solid var(--cyan-dim);
   border-radius: 13px;
-  background: rgba(0, 243, 255, 0.08);
+  background: rgba(var(--accent-rgb), 0.08);
   color: var(--cyan);
-  box-shadow: 0 0 20px rgba(0, 243, 255, 0.1);
+  box-shadow: 0 0 20px rgba(var(--accent-rgb), 0.1);
 }
 
 .security-eyebrow,
@@ -50,7 +50,7 @@
   padding: 0 14px;
   border: 1px solid var(--cyan-dim);
   border-radius: 9px;
-  background: rgba(0, 243, 255, 0.09);
+  background: rgba(var(--accent-rgb), 0.09);
   color: var(--cyan);
   font-size: 0.76rem;
   font-weight: 700;
@@ -58,7 +58,7 @@
   transition: var(--transition);
 }
 
-.security-scan-button:hover:not(:disabled) { background: rgba(0, 243, 255, 0.16); border-color: var(--cyan); }
+.security-scan-button:hover:not(:disabled) { background: rgba(var(--accent-rgb), 0.16); border-color: var(--cyan); }
 .security-scan-button:disabled { opacity: 0.6; cursor: wait; }
 .security-scan-button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 .security-spinning { animation: security-spin 1.2s linear infinite; }
@@ -78,12 +78,12 @@
   padding: 17px 18px;
   border: 1px solid rgba(255, 184, 0, 0.28);
   border-radius: 13px;
-  background: linear-gradient(115deg, rgba(255, 184, 0, 0.075), rgba(14, 14, 26, 0.65) 75%);
+  background: linear-gradient(115deg, rgba(255, 184, 0, 0.075), rgba(var(--panel-rgb), 0.65) 75%);
 }
 
 .security-status-card.is-ready {
   border-color: rgba(10, 255, 10, 0.24);
-  background: linear-gradient(115deg, rgba(10, 255, 10, 0.055), rgba(14, 14, 26, 0.65) 75%);
+  background: linear-gradient(115deg, rgba(10, 255, 10, 0.055), rgba(var(--panel-rgb), 0.65) 75%);
 }
 
 .security-status-icon { display: grid; color: var(--amber); }
@@ -128,7 +128,7 @@
   padding: 15px;
   border: 1px solid var(--panel-border);
   border-radius: 12px;
-  background: rgba(14, 14, 26, 0.67);
+  background: rgba(var(--panel-rgb), 0.67);
 }
 
 .security-card-heading { display: flex; align-items: center; gap: 10px; color: var(--cyan); }
@@ -144,7 +144,7 @@
   align-items: center;
   gap: 8px;
   min-height: 34px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  border-bottom: 1px solid rgba(var(--hairline-rgb),0.045);
   color: #c4c8d3;
   font-size: 0.69rem;
 }
@@ -160,7 +160,7 @@
 .security-card-note {
   margin-top: 12px;
   padding-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  border-top: 1px solid rgba(var(--hairline-rgb),0.055);
   color: var(--text-muted);
   font-size: 0.65rem;
   line-height: 1.5;
@@ -190,7 +190,7 @@
 
 .security-empty { display: flex; align-items: center; gap: 9px; min-height: 92px; color: var(--text-muted); font-size: 0.72rem; line-height: 1.5; }
 .security-empty.security-clean { color: #82e69b; }
-.security-spinner { width: 15px; height: 15px; border: 2px solid rgba(0, 243, 255, 0.18); border-top-color: var(--cyan); border-radius: 50%; animation: security-spin 0.8s linear infinite; }
+.security-spinner { width: 15px; height: 15px; border: 2px solid rgba(var(--accent-rgb), 0.18); border-top-color: var(--cyan); border-radius: 50%; animation: security-spin 0.8s linear infinite; }
 
 .security-guidance {
   display: flex;
@@ -198,9 +198,9 @@
   gap: 12px;
   margin-top: 15px;
   padding: 15px;
-  border: 1px solid rgba(0, 243, 255, 0.15);
+  border: 1px solid rgba(var(--accent-rgb), 0.15);
   border-radius: 12px;
-  background: rgba(0, 243, 255, 0.035);
+  background: rgba(var(--accent-rgb), 0.035);
 }
 
 .security-guidance-icon { display: grid; flex-shrink: 0; color: var(--cyan); }
@@ -208,7 +208,7 @@
 .security-guidance h2 { margin: 0 0 7px; padding: 0; border: 0; font-size: 0.8rem; }
 .security-guidance ul { margin: 0 0 0 16px; color: var(--text-muted); font-size: 0.68rem; line-height: 1.55; }
 .security-guidance li { margin: 3px 0; }
-.security-local-badge { padding: 5px 7px; border: 1px solid rgba(0, 243, 255, 0.18); color: var(--cyan); font-size: 0.58rem; }
+.security-local-badge { padding: 5px 7px; border: 1px solid rgba(var(--accent-rgb), 0.18); color: var(--cyan); font-size: 0.58rem; }
 .security-scanned-at { margin-top: 10px; color: var(--text-muted); font-size: 0.62rem; text-align: right; }
 
 @media (max-width: 850px) {

@@ -5,6 +5,7 @@ import Chat from "../src/components/Chat.jsx";
 import { createDelegationConversation, updateDelegationConversation } from "../src/utils/delegationConversations.js";
 
 const streamChatMock = vi.fn();
+const generateCloudImageMock = vi.fn();
 vi.mock("../src/utils/api", async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -12,6 +13,7 @@ vi.mock("../src/utils/api", async (importOriginal) => {
     fetchModels: vi.fn(async () => ({ models: {} })),
     readSkill: vi.fn(async (slug) => ({ name: slug, content: `Test instructions for ${slug}` })),
     streamChat: (...args) => streamChatMock(...args),
+    generateCloudImage: (...args) => generateCloudImageMock(...args),
     fsList: vi.fn(async (dir) => ({ path: dir, entries: [{ type: "dir", name: "Blind Delivery" }] })),
   };
 });
@@ -27,6 +29,8 @@ beforeEach(() => {
   localStorage.clear();
   streamChatMock.mockReset();
   streamChatMock.mockImplementation(() => reply("Assistant reply"));
+  generateCloudImageMock.mockReset();
+  generateCloudImageMock.mockResolvedValue({ model: "FLUX.2 Klein 4B (Local)", path: "Vault/Images/test.png" });
 });
 afterEach(() => cleanup());
 
@@ -80,6 +84,21 @@ describe("chat turn handling", () => {
     const followUp = streamChatMock.mock.calls.at(-1)[0];
     expect(JSON.stringify(followUp.messages)).toContain("TOOL RESULT (LIST)");
     expect(JSON.stringify(followUp.messages)).toContain("Blind Delivery");
+  });
+
+  it("generates only one image even when the model emits a second IMAGE tag", async () => {
+    streamChatMock.mockImplementationOnce(() => reply("Creating [[IMAGE: a red bicycle]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Let me also try [[IMAGE: a blue bicycle]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Done - the image is in Vault/Images."));
+    const { container } = render(<Chat />);
+    const agentSelect = await screen.findByLabelText("Chat as");
+    fireEvent.change(agentSelect, { target: { value: "artist" } });
+    const input = screen.getByPlaceholderText("Message the agent...");
+    fireEvent.change(input, { target: { value: "Draw a bicycle" } });
+    fireEvent.click(container.querySelector(".send-btn"));
+
+    expect(await screen.findByText("Done - the image is in Vault/Images.")).toBeTruthy();
+    expect(generateCloudImageMock).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the user message and renders the streamed response as an assistant message", async () => {

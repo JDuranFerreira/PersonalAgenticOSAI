@@ -1,0 +1,298 @@
+/* ==========================================================================
+   Agentic OS — Settings tab styles (theme-aware via variables)
+   ========================================================================== */
+.settings-page {
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px 26px 40px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.settings-title-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.settings-brand-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  color: var(--cyan);
+  border: 1px solid var(--panel-border);
+  background: rgba(var(--accent-rgb), 0.07);
+  box-shadow: var(--glow-cyan);
+}
+
+.settings-eyebrow {
+  font-size: 0.6rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.settings-header h1 {
+  font-size: 1.25rem;
+  letter-spacing: 0.04em;
+}
+
+.settings-header p {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* ---------------- cards ---------------- */
+.settings-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 720px;
+}
+
+.settings-card {
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  backdrop-filter: blur(10px);
+  box-shadow: var(--shadow);
+  padding: 16px 18px;
+}
+
+.settings-card h2 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.72rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--cyan);
+  margin-bottom: 14px;
+}
+
+/* ---------------- rows ---------------- */
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0;
+}
+
+.settings-row-bordered {
+  border-top: 1px solid var(--panel-border);
+  margin-top: 10px;
+  padding-top: 14px;
+}
+
+.settings-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.settings-hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.settings-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--panel-border);
+  background: rgba(var(--panel-rgb), 0.55);
+  color: var(--text);
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.settings-btn:hover {
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+
+.settings-btn.danger {
+  border-color: rgba(255, 42, 42, 0.4);
+  color: var(--red);
+}
+
+.settings-btn.danger:hover {
+  background: rgba(255, 42, 42, 0.12);
+  border-color: var(--red);
+}
+
+.settings-ok {
+  font-size: 0.72rem;
+  color: var(--green);
+}
+
+.settings-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  margin-right: 2px;
+}
+
+.settings-dot.ok {
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+}
+
+.settings-dot.down {
+  background: var(--red);
+  box-shadow: 0 0 8px var(--red);
+}
+
+.settings-dot.checking {
+  background: var(--amber);
+  animation: settings-pulse 1s ease-in-out infinite;
+}
+
+@keyframes settings-pulse {
+  50% { opacity: 0.3; }
+}
+
+.settings-version {
+  color: var(--cyan);
+}
+
+/* ---------------- theme picker ---------------- */
+.settings-theme-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin: 10px 0 4px;
+}
+
+.settings-theme-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--panel-border);
+  background: rgba(var(--panel-rgb), 0.55);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: var(--transition);
+}
+
+.settings-theme-card:hover {
+  border-color: var(--cyan);
+}
+
+.settings-theme-card.selected {
+  border-color: var(--cyan);
+  box-shadow: var(--glow-cyan);
+  background: rgba(var(--accent-rgb), 0.08);
+}
+
+.settings-theme-card svg {
+  color: var(--cyan);
+}
+
+.settings-theme-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.settings-theme-hint {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.settings-theme-check {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+}
+
+/* ---------------- switch ---------------- */
+.settings-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--panel-border);
+  background: rgba(var(--panel-rgb), 0.55);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: var(--transition);
+}
+
+.settings-switch.on {
+  background: rgba(var(--accent-rgb), 0.25);
+  border-color: var(--cyan);
+}
+
+.settings-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: var(--transition);
+}
+
+.settings-switch.on .settings-switch-knob {
+  left: 22px;
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan);
+}
+
+/* ---------------- about ---------------- */
+.settings-about p {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.settings-about code {
+  font-size: 0.72rem;
+  color: var(--cyan);
+  background: rgba(var(--accent-rgb), 0.08);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+@media (max-width: 640px) {
+  .settings-theme-grid { grid-template-columns: 1fr; }
+  .settings-row { flex-direction: column; align-items: flex-start; }
+}

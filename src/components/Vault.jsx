@@ -4,7 +4,7 @@
    notes, code and images. Zazu can open any note via [[NAVIGATE: vault:path]].
    ========================================================================== */
 import { useState, useEffect, useCallback, useRef } from "react";
-import { fsList, fsRead, fsSearch, fsRawUrl } from "../utils/api";
+import { fsList, fsRead, fsWrite, fsSearch, fsRawUrl } from "../utils/api";
 import { renderMarkdown, escapeHtml } from "../utils/markdown";
 import { VAULT_OPEN_EVENT, VAULT_PENDING_KEY } from "../utils/vaultEvents";
 import { useResizableWidth } from "../utils/useResizableWidth";
@@ -35,7 +35,7 @@ function Splitter({ onDragStart, onNudge, onReset, label }) {
 }
 import {
   Brain, Home, Folder, FolderOpen, FileText, FileCode, Image, File, Clock,
-  Copy, Check, Download, X, RefreshCw, LayoutGrid, List, Search, ChevronRight, Sparkles,
+  Copy, Check, Download, X, RefreshCw, LayoutGrid, List, Search, ChevronRight, Sparkles, Pencil,
 } from "lucide-react";
 import "./Vault.css";
 
@@ -128,6 +128,10 @@ export default function Vault() {
   const [view, setView] = useState("grid");
   const [openFile, setOpenFile] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState(null);
   const searchRef = useRef(null);
   const openReqRef = useRef(0);
   const [previewExpanded, setPreviewExpanded] = useState(false);
@@ -272,7 +276,21 @@ export default function Vault() {
     };
   }, [query]);
 
+  function discardEdit() {
+    if (!editing || draft === openFile?.content) return true;
+    return window.confirm("Discard unsaved changes?");
+  }
+
+  function resetEdit() {
+    setEditing(false);
+    setDraft("");
+    setSaving(false);
+    setEditError(null);
+  }
+
   const openPath = useCallback(async (path, name, meta = {}) => {
+    if (!discardEdit()) return;
+    resetEdit();
     const kind = kindOf(name, "file");
     const id = ++openReqRef.current;
     const base = { path, name, kind, ...meta };
@@ -304,6 +322,8 @@ export default function Vault() {
   }, []);
 
   const go = (path) => {
+    if (!discardEdit()) return;
+    resetEdit();
     handleSearchChange("");
     setOpenFile(null);
     navigateFolder(path);
@@ -353,18 +373,29 @@ export default function Vault() {
   useEffect(() => {
     const onKey = (e) => {
       const tag = (e.target?.tagName || "").toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && editing) {
+        e.preventDefault();
+        saveEdit();
+        return;
+      }
       if (e.key === "/" && tag !== "input" && tag !== "textarea") {
         e.preventDefault();
         searchRef.current?.focus();
       }
       if (e.key === "Escape") {
-        if (query) handleSearchChange("");
-        else setOpenFile(null);
+        if (editing) {
+          e.preventDefault();
+          cancelEdit();
+        } else if (query) {
+          handleSearchChange("");
+        } else {
+          closeReader();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [query, handleSearchChange]);
+  }, [query, handleSearchChange, editing, draft, openFile, saving]);
 
   const copyPath = () => {
     if (!openFile) return;
@@ -385,6 +416,62 @@ export default function Vault() {
     a.download = openFile.name;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  // Only complete, plain-text notes are editable. A truncated read holds just
+  // the first 60 KB, so saving it back would silently destroy the rest.
+  const canEdit = openFile?.kind === "note" && openFile.content != null && !openFile.truncated;
+
+  const startEdit = () => {
+    if (!canEdit) return;
+    setDraft(openFile.content);
+    setEditError(null);
+    setEditing(true);
+  };
+
+  const cancelEdit = () => {
+    if (!discardEdit()) return;
+    resetEdit();
+  };
+
+  const saveEdit = async () => {
+    if (!openFile || saving) return;
+    setSaving(true);
+    setEditError(null);
+    try {
+      // Manual edits are attributed to Scriber, the documentation specialist.
+      await fsWrite(openFile.path, draft, "scriber");
+      const next = {
+        ...openFile,
+        content: draft,
+        size: new TextEncoder().encode(draft).length,
+        truncated: false,
+      };
+      try {
+        const d = await fsRead(openFile.path);
+        next.content = d.content;
+        next.size = d.size;
+        next.truncated = d.truncated;
+      } catch {
+        // Keep the text we just wrote if the confirming read fails.
+      }
+      setOpenFile(next);
+      setPreviews((prev) => ({
+        ...prev,
+        [openFile.path]: { title: titleFrom(openFile.name, next.content), excerpt: excerptFrom(next.content) },
+      }));
+      resetEdit();
+    } catch (err) {
+      setEditError(err.message || "Could not save the file");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const closeReader = () => {
+    if (!discardEdit()) return;
+    resetEdit();
+    setOpenFile(null);
   };
 
   const crumbs = currentPath.split("/");
@@ -569,6 +656,18 @@ export default function Vault() {
         </div>
       );
     }
+    if (editing) {
+      return (
+        <textarea
+          className="vault-editor"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          spellCheck={false}
+          autoFocus
+          aria-label={`Edit ${openFile.name}`}
+        />
+      );
+    }
     if (openFile.kind === "html") {
       return (
         <div className="vault-html-wrap">
@@ -721,9 +820,32 @@ export default function Vault() {
                 </div>
               </div>
               <div className="vault-reader-actions">
-                <button className="vault-icon-btn" onClick={copyPath} title="Copy path">
-                  {copied ? <Check size={14} /> : <Copy size={14} />}
-                </button>
+                {editing ? (
+                  <>
+                    <button className="vault-edit-save" onClick={saveEdit} disabled={saving} title="Save (Ctrl+S)">
+                      <Check size={13} /> {saving ? "Saving…" : "Save"}
+                    </button>
+                    <button className="vault-icon-btn" onClick={cancelEdit} title="Cancel (Esc)">
+                      <X size={14} />
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {canEdit && (
+                      <button className="vault-icon-btn" onClick={startEdit} title="Edit Markdown">
+                        <Pencil size={14} />
+                      </button>
+                    )}
+                    <button className="vault-icon-btn" onClick={copyPath} title="Copy path">
+                      {copied ? <Check size={14} /> : <Copy size={14} />}
+                    </button>
+                    {openFile.content != null && (
+                      <button className="vault-icon-btn" onClick={download} title="Download">
+                        <Download size={14} />
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   className="vault-icon-btn"
                   onClick={() => setPreviewExpanded((v) => !v)}
@@ -731,12 +853,7 @@ export default function Vault() {
                 >
                   {previewExpanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
                 </button>
-                {openFile.content != null && (
-                  <button className="vault-icon-btn" onClick={download} title="Download">
-                    <Download size={14} />
-                  </button>
-                )}
-                <button className="vault-icon-btn" onClick={() => setOpenFile(null)} title="Close (Esc)">
+                <button className="vault-icon-btn" onClick={closeReader} title="Close (Esc)">
                   <X size={14} />
                 </button>
               </div>
@@ -745,6 +862,8 @@ export default function Vault() {
               {openFile.size != null && <span>{fmtSize(openFile.size)}</span>}
               {openFile.modified ? <span><Clock size={11} /> {timeAgo(openFile.modified)}</span> : null}
               {openFile.truncated && <span className="warn">Showing first 60 KB</span>}
+              {editing && <span className="warn">Editing Markdown · Ctrl+S to save</span>}
+              {editError && <span className="error">{editError}</span>}
             </div>
             <div className="vault-reader-body">{renderReaderBody()}</div>
           </aside>

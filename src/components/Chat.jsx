@@ -9,7 +9,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { speak, speakKokoro, stopTts, isTtsSupported, getVoices, looksPolish } from "../utils/tts";
 import { startListening, stopListening, isSttSupported } from "../utils/stt";
 import {
-  streamChat, fetchModels, readSkill, fsList, fsRead, fsWrite, bashShell, webSearch, webFetch,
+  streamChat, readSkill, fsList, fsRead, fsWrite, bashShell, webSearch, webFetch,
   fetchProjects, learnNote, calendarList, calendarCreate, createRoutineFromDescription,
   syncFreeModels, generateCloudImage, fsRawUrl, MODELS, fetchModelCatalog, onCatalogInvalidated,
   ragQuery,
@@ -21,7 +21,7 @@ import StatusIndicator from "./StatusIndicator";
 import ApprovalPrompt from "./ApprovalPrompt";
 import ConversationHistory from "./ConversationHistory";
 import ModelSelector from "./ModelSelector";
-import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS } from "../agents/zazu";
+import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, resolveSystem } from "../agents/zazu";
 import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT } from "../agents/settings";
 import { CONVERSATIONS_UPDATED_EVENT } from "../utils/delegationConversations";
 import { VAULT_OPEN_EVENT, VAULT_PENDING_KEY } from "../utils/vaultEvents";
@@ -33,11 +33,14 @@ import { Mic, MicOff, Speaker, VolumeOff, SquareStop, RefreshCw } from "lucide-r
 const STORAGE_KEY = "agentic_os_conversations";
 const ACTIVE_AGENT_KEY = "agentic_os_chat_agent";
 const CHAT_TOOL_LIMIT = 35;
+const MAX_IMAGES_PER_TURN = 1; // free models otherwise keep emitting IMAGE tags for "variations"
 const MAX_CHAT_TOOL_RESULT = 4000;
 // Window the transcript sent to the model: unbounded history eventually
 // breaks the provider's context limit and slows every turn.
 const MAX_HISTORY_MESSAGES = 30;
-const ZAZU_CHAT_TOOLS = ["LIST", "READ", "ASK", "LEARN", "RECALL", "NAVIGATE", "CALENDAR", "REMIND", "PROJECTS", "ROUTINE", "SYNC", "BASH"];
+// Zazu's tool allow-list comes from the registry definition (agents/zazu.js) —
+// the orchestrator coordinates and never runs a shell.
+const ZAZU_CHAT_TOOLS = [...ZAZU.tools];
 const CHAT_VALID_TABS = ["chat", "agents", "health", "routines", "vault", "calendar", "skills", "projects", "security"];
 const NAVIGATE_EVENT = "agentic_os_navigate";
 
@@ -590,7 +593,7 @@ export default function Chat() {
           width: 1024,
           height: 1024,
         });
-        return `Image generated successfully with ${image.model}. Saved to ${image.path}.\n\n![Generated artwork](${fsRawUrl(image.path)})`;
+        return `Image generated successfully with ${image.model}. Saved to ${image.path}. One image per request; do not generate another unless the user asks.\n\n![Generated artwork](${fsRawUrl(image.path)})`;
       }
       if (tool === "CALENDAR") {
         const now = Date.now();
@@ -638,7 +641,7 @@ export default function Chat() {
   // would run against the PREVIOUS user message.
   async function buildHistory(extra = [], ragSourceText = null) {
     const profile = selectedAgentId === "zazu" ? ZAZU : FUTURE_AGENTS.find((agent) => agent.id === selectedAgentId);
-    const basePrompt = agentSettings.system || profile?.system || `You are ${agentSettings.name}, a helpful tutor and assistant.`;
+    const basePrompt = agentSettings.system || resolveSystem(profile) || `You are ${agentSettings.name}, a helpful tutor and assistant.`;
     const tools = selectedAgentId === "zazu" ? ZAZU_CHAT_TOOLS : (profile?.tools || []);
     const toolPolicy = tools.length
       ? `CHAT TOOLS: This Chat can execute only these tools: ${tools.join(", ")}. Emit at most one tool tag per turn, then stop and wait for its result; you will receive a TOOL RESULT message and another turn. Never claim success before the tool result confirms it. WRITE must use [[WRITE: path]], the complete file contents, then [[/WRITE]]. The server enforces each profile's write scope. ${tools.includes("BASH") ? "BASH runs ONE command in Windows cmd.exe — NOT bash: use dir, type, where, findstr, set; Unix commands (ls, cat, grep, pwd, head, tail) are not recognized and will fail. A failed command returns its exit code and stderr — read them and adjust instead of retrying the same command." : ""} ${selectedAgentId === "zazu" ? "In this Chat, do not emit DELEGATE tags; use your direct tools or tell the user to select a specialist from the Chat as menu." : ""}`
@@ -714,6 +717,7 @@ export default function Chat() {
     let lastTurnSig = "";
     let turnRepeats = 0;
     let lastToolSig = "";
+    let imagesGenerated = 0;
     const workingLog = () =>
       `**Working**\n\n${toolSteps.map((s) => `- ${s}`).join("\n")}` +
       (toolTurns.length ? `\n\n**Turn transcript**\n\n${toolTurns.join("\n\n")}` : "");
@@ -777,6 +781,25 @@ export default function Chat() {
 
       const writeMatch = content.match(WRITE_RE);
       const [, tool, arg] = toolMatch;
+      if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
+        toolHistory.push({ role: "assistant", content });
+        toolHistory.push({
+          role: "user",
+          content: "You already generated an image for this request. Do NOT call IMAGE again or create variations. Give your final answer now using the saved image path from the earlier TOOL RESULT.",
+        });
+        content = await typeWriter(
+          (stepContent) => {
+            onStreamed?.(stepContent);
+            updateMessage(assistantMessage.id, { content: stripToolTags(stepContent), thinking: workingLog(), streaming: true });
+          },
+          streamChat({ model: selectedModel, messages: toolHistory, temperature: 0.3, signal: controller.signal })
+        );
+        if (TOOL_RE.test(content)) {
+          content = `${stripToolTags(content)}\n\n_(Only one image is generated per request. Ask for another image explicitly if you want more.)_`;
+          break;
+        }
+        continue;
+      }
       const toolSig = `${tool}:${arg.replace(/\s+/g, " ").trim().toLowerCase()}`;
       const label = describeChatTool(tool, arg);
       toolSteps.push(label);
@@ -789,14 +812,18 @@ export default function Chat() {
       });
 
       const result = await runChatTool(tool, arg, writeMatch?.[2] || "");
+      if (tool === "IMAGE" && !result.startsWith("TOOL ERROR:")) imagesGenerated++;
       const repeatWarn = toolSig === lastToolSig
         ? "\n\nNOTE: this is the exact same tool call as last turn. If it failed before, repeating it will not change the result — try a different approach, or give your final answer without tool tags now."
         : "";
       lastToolSig = toolSig;
+      const nextStep = tool === "IMAGE"
+        ? "An image was generated. Do not generate another one: report the saved path in your final answer and stop."
+        : "Continue: use this result, call another tool, or give your final answer without tool tags.";
       toolHistory.push({ role: "assistant", content });
       toolHistory.push({
         role: "user",
-        content: `TOOL RESULT (${tool}) — context for you only, do not repeat it verbatim:\n${result.slice(0, MAX_CHAT_TOOL_RESULT)}${repeatWarn}\n\nContinue: use this result, call another tool, or give your final answer without tool tags.`,
+        content: `TOOL RESULT (${tool}) — context for you only, do not repeat it verbatim:\n${result.slice(0, MAX_CHAT_TOOL_RESULT)}${repeatWarn}\n\n${nextStep}`,
       });
 
       const nextGenerator = streamChat({

@@ -4,7 +4,7 @@
    localStorage. Editors dispatch "zazu-settings-changed" so live components
    (e.g. the ZazuPanel right sidebar) pick changes up immediately.
    ========================================================================== */
-import { ZAZU, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, FUTURE_AGENTS } from "./zazu";
+import { ZAZU, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, FUTURE_AGENTS, resolveSystem } from "./zazu";
 
 const SETTINGS_KEY = "agentic_os_agent_settings_v2";
 export const SETTINGS_EVENT = "agentic_os-agent-settings-changed";
@@ -34,7 +34,7 @@ function defaults(agentId) {
     name: agent.name,
     role: agent.role,
     description: agent.description || `Agent ${agent.name}`, // fallback to id if no description
-    system: agent.system || `You are ${agent.name}, an agent of Agentic OS.`,
+    system: resolveSystem(agent) || `You are ${agent.name}, an agent of Agentic OS.`,
     promptVersion: agent.promptVersion || 1,
     wakeWord: agent.wakeWord || "agent",
     model: ZAZU_FAST_MODELS[0].id,
@@ -56,13 +56,12 @@ export function loadAgentSettings(agentId) {
     const base = defaults(agentId);
     const stored = all[agentId] || {};
     const merged = { ...base, ...stored };
-    // Upgrade the earlier generic specialist prompt to the profile's new
-    // operational prompt, while preserving any prompt the user customized.
-    // Bumping an agent's promptVersion in zazu.js refreshes its system prompt
-    // once (overriding a stale stored copy); after that, user edits stick.
+    // Upgrade an outdated stored prompt to the profile's current one (Zazu
+    // included — bumping promptVersion in zazu.js refreshes it once, then
+    // user edits stick again).
     const oldGenericPrompt = `You are ${base.name}, an agent of Agentic OS.`;
     const versionOutdated = (stored.promptVersion ?? 1) !== base.promptVersion;
-    if (agentId !== "zazu" && (!stored.system || stored.system === oldGenericPrompt || versionOutdated)) {
+    if (!stored.system || stored.system === oldGenericPrompt || versionOutdated) {
       merged.system = base.system;
       merged.promptVersion = base.promptVersion;
     }

@@ -4,6 +4,11 @@ import { defineConfig } from 'vite'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // tests/protocol.test.js runs on the Node test runner (node --test), not
+  // vitest — its node:test suites register outside vitest's discovery.
+  test: {
+    exclude: ['**/node_modules/**', 'tests/protocol.test.js'],
+  },
   build: {
     // PDF.js is isolated in a lazy-loaded chunk for PDF attachments.
     chunkSizeWarningLimit: 550,

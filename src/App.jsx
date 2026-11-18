@@ -13,11 +13,12 @@ import Skills from "./components/Skills";
 import Projects from "./components/Projects";
 import Routines from "./components/Routines";
 import Security from "./components/Security";
+import Settings from "./components/Settings";
 import ZazuPanel from "./components/ZazuPanel";
 import ResizeHandle from "./components/ResizeHandle";
 import ErrorBoundary from "./components/ErrorBoundary";
 import { useResizableWidth } from "./utils/useResizableWidth";
-import { Home as HomeIcon, MessageSquare, Bot, FolderOpen, CalendarDays, Puzzle, Code2, Activity, Repeat, ShieldCheck } from "lucide-react";
+import { Home as HomeIcon, MessageSquare, Bot, FolderOpen, CalendarDays, Puzzle, Code2, Activity, Repeat, ShieldCheck, Settings as SettingsIcon } from "lucide-react";
 
 const NAVIGATE_EVENT = "agentic_os_navigate";
 
@@ -134,12 +135,20 @@ export default function App() {
           <ShieldCheck />
           <span>Security</span>
         </button>
+        <button
+          className={`rail-tab ${tab === "settings" ? "active" : ""}`}
+          title="Settings — theme and local data"
+          onClick={() => setTab("settings")}
+        >
+          <SettingsIcon />
+          <span>Settings</span>
+        </button>
         <div className="rail-spacer" />
       </nav>
 
       <div className="tab-content">
         <ErrorBoundary>
-          {tab === "home" ? <Home /> : tab === "chat" ? <Chat /> : tab === "agents" ? <Agents /> : tab === "health" ? <Health /> : tab === "routines" ? <Routines /> : tab === "vault" ? <Vault /> : tab === "calendar" ? <Calendar /> : tab === "skills" ? <Skills /> : tab === "projects" ? <Projects /> : tab === "security" ? <Security /> : <Vault />}
+          {tab === "home" ? <Home /> : tab === "chat" ? <Chat /> : tab === "agents" ? <Agents /> : tab === "health" ? <Health /> : tab === "routines" ? <Routines /> : tab === "vault" ? <Vault /> : tab === "calendar" ? <Calendar /> : tab === "skills" ? <Skills /> : tab === "projects" ? <Projects /> : tab === "security" ? <Security /> : tab === "settings" ? <Settings /> : <Vault />}
         </ErrorBoundary>
       </div>
 

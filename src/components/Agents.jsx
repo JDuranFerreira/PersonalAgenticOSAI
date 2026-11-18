@@ -20,7 +20,9 @@ import { Bot, Search, Code, Image as ImageIcon, RotateCcw, Check, FileText, Glob
 const FUTURE_ICONS = { search: <Search size={15} />, code: <Code size={15} />, image: <ImageIcon size={15} />, fileText: <FileText size={15} />, globe: <Globe size={15} />, "graduation-cap": <GraduationCap size={17} />, check: <Check size={15} /> };
 // Matches Chat's actual Zazu allow-list (ZAZU_CHAT_TOOLS) so the UI shows the
 // real permissions — previously RECALL and BASH were hidden here.
-const ZAZU_TOOLS = ["LIST", "READ", "ASK", "LEARN", "MOVE", "RECALL", "NAVIGATE", "CALENDAR", "REMIND", "PROJECTS", "ROUTINE", "SYNC", "BASH"];
+// Zazu's tool allow-list comes from the registry definition — the orchestrator
+// coordinates and never runs a shell.
+const ZAZU_TOOLS = [...ZAZU.tools];
 const TOOL_LABELS = {
   LIST: "Browse files", READ: "Read files", ASK: "Ask you questions", WRITE: "Save files",
   MOVE: "Move files/folders", SEARCH: "Web search", FETCH: "Read web pages", IMAGE: "Create images", NAVIGATE: "Navigate tabs",
@@ -63,6 +65,7 @@ export default function Agents() {
   const [saved, setSaved] = useState(false);
   const [imageModels, setImageModels] = useState([]);
   const [imageProviderConfigured, setImageProviderConfigured] = useState(false);
+  const [cloudflareLimited, setCloudflareLimited] = useState(false);
   const [installedSkills, setInstalledSkills] = useState([]);
   const [skillsLoading, setSkillsLoading] = useState(true);
   const [skillsError, setSkillsError] = useState("");
@@ -98,7 +101,8 @@ export default function Agents() {
       .then((data) => {
         if (!alive) return;
         setImageModels(data.models || []);
-        setImageProviderConfigured(Boolean(data.configured));
+        setImageProviderConfigured(Boolean(data.configured || data.localAvailable));
+        setCloudflareLimited(Boolean(data.cloudflareLimited));
       })
       .catch(() => {
         if (alive) {
@@ -366,7 +370,7 @@ export default function Agents() {
 
           {selectedAgentId === "artist" && (
             <div className="settings-field">
-              <label>Cloudflare image model</label>
+              <label>Image model</label>
               <select
                 className="model-select wide"
                 value={settings.imageModel || "flux-2-klein-9b"}
@@ -381,8 +385,10 @@ export default function Agents() {
               </select>
               <p className={`settings-hint ${imageProviderConfigured ? "" : "warning"}`}>
                 {imageProviderConfigured
-                  ? "Generated images are saved to Vault/Images. Cloudflare Workers AI limits and billing apply."
-                  : "Cloudflare Workers AI credentials are not configured in this app's server. Models will be listed but generation is unavailable until configured."}
+                  ? cloudflareLimited
+                    ? "Cloudflare's free quota is exhausted, so generation is using the local FLUX.2 Klein 4B (ComfyUI). Images are saved to Vault/Images."
+                    : "Generated images are saved to Vault/Images. If Cloudflare hits its limit, generation automatically falls back to the local FLUX.2 Klein 4B (ComfyUI)."
+                  : "No image provider is available. Start ComfyUI on port 8188 or configure Cloudflare credentials in the server."}
               </p>
             </div>
           )}

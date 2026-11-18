@@ -8,10 +8,11 @@
    ========================================================================== */
 import { useState, useEffect, useRef, useCallback } from "react";
 import { streamChat, fsList, fsRead, fsWrite, fsRawUrl, bashShell, webSearch, webFetch, generateCloudImage, calendarList, calendarCreate, fetchProjects, readSkill, learnNote, fetchOverview, fetchMemory, createRoutineFromDescription, syncFreeModels, ragQuery } from "../utils/api";
-import { isSttSupported, createWakeListener } from "../utils/stt";
+import { isSttSupported, createWakeListener, createRecorderWakeListener, isRecorderFallbackPreferred, canWakeListen } from "../utils/stt";
+import { loadUiSettings } from "../utils/theme";
 import { speak, stopTts, isTtsSupported, speakKokoro, looksPolish } from "../utils/tts";
 import Message from "./Message";
-import { ZAZU, FUTURE_AGENTS, DELEGATE_RE, TOOL_RE, WRITE_RE, DETAILS_RE } from "../agents/zazu";
+import { ZAZU, FUTURE_AGENTS, DELEGATE_RE, TOOL_RE, WRITE_RE, DETAILS_RE, resolveSystem } from "../agents/zazu";
 import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT } from "../agents/settings";
 import { VAULT_OPEN_EVENT, VAULT_PENDING_KEY } from "../utils/vaultEvents";
 import { createDelegationConversation, updateDelegationConversation } from "../utils/delegationConversations";
@@ -22,6 +23,7 @@ import { Mic, Ear, Volume2, VolumeX, SquareStop, ClipboardList, HelpCircle, Tras
 
 const MAX_TOOL_RESULT = 4000; // chars fed back to the model per tool result
 const MAX_ITERATIONS = 35;     // tool-loop safety cap
+const MAX_IMAGES_PER_TURN = 1; // one generated image per request, even if the model asks for "variations"
 
 // Rate-limit / availability errors that justify trying the next fast model
 function isRetryableModelError(msg) {
@@ -41,7 +43,7 @@ export default function ZazuPanel() {
   const activeAgentRef = useRef(activeAgentId);
   useEffect(() => { activeAgentRef.current = activeAgentId; }, [activeAgentId]);
   const activeProfile = activeAgentId === "zazu"
-    ? { ...ZAZU, status: "ready", tools: ["LIST", "READ", "ASK", "LEARN", "MOVE", "NAVIGATE", "CALENDAR", "REMIND", "PROJECTS", "ROUTINE", "SYNC"] }
+    ? { ...ZAZU, status: "ready" }
     : FUTURE_AGENTS.find((agent) => agent.id === activeAgentId) || FUTURE_AGENTS[0];
   useEffect(() => {
     const reload = (event) => {
@@ -85,6 +87,13 @@ export default function ZazuPanel() {
   const [wakeArmed, setWakeArmed] = useState(false);
   const [heardPreview, setHeardPreview] = useState("");
   const [wakeError, setWakeError] = useState(null);
+  const wakeModeRef = useRef({ keepListening: false, requireWake: false }); // set when the mic is armed
+  const ttsActiveRef = useRef(false); // true while Zazu's own voice is playing
+  const ttsEndedAtRef = useRef(0); // short cooldown after speech ends
+  const clearTtsState = () => {
+    ttsActiveRef.current = false;
+    ttsEndedAtRef.current = Date.now();
+  };
 
   // ---------- Refs (wake callbacks must see fresh state) ----------
   const isStreamingRef = useRef(false);
@@ -140,9 +149,9 @@ export default function ZazuPanel() {
 
   function systemPrompt(agentId = activeAgentRef.current, agentSettings = settingsRef.current) {
     const profile = agentId === "zazu"
-      ? { ...ZAZU, status: "ready", tools: ["LIST", "READ", "ASK", "LEARN", "MOVE", "RECALL", "NAVIGATE", "CALENDAR", "REMIND", "PROJECTS", "ROUTINE", "SYNC"] }
+      ? ZAZU
       : FUTURE_AGENTS.find((agent) => agent.id === agentId);
-    const base = agentSettings.system || profile?.system || "You are a helpful specialist agent.";
+    const base = agentSettings.system || resolveSystem(profile) || "You are a helpful specialist agent.";
     let prompt = base;
     if (agentId !== "zazu") {
       const enabled = profile?.status === "ready";
@@ -317,7 +326,7 @@ export default function ZazuPanel() {
         width: 1024,
         height: 1024,
       });
-      return `Image generated successfully with ${image.model}. Saved to ${image.path}.\n\n![Generated artwork](${fsRawUrl(image.path)})`;
+      return `Image generated successfully with ${image.model}. Saved to ${image.path}. One image per request; do not generate another unless the user asks.\n\n![Generated artwork](${fsRawUrl(image.path)})`;
     }
     if (tool === "CALENDAR") {
       const now = Date.now();
@@ -438,6 +447,8 @@ export default function ZazuPanel() {
     let lastTurnSig = "";
     let turnRepeats = 0;
     let lastToolSig = "";
+    let imagesGenerated = 0;
+    let imageRefused = false;
     const reportProgress = (activity) => {
       updateDelegationConversation({ delegationId, activity, status: "running" });
       setLedger((prev) => prev.map((entry) => entry.id === delegationId ? { ...entry, activity } : entry));
@@ -480,6 +491,16 @@ export default function ZazuPanel() {
       }
 
       const [, tool, arg] = toolMatch;
+      if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
+        if (imageRefused) break;
+        imageRefused = true;
+        history = [
+          ...history,
+          { role: "assistant", content: turn },
+          { role: "user", content: "You already generated an image for this request. Do NOT call IMAGE again or create variations. Deliver your final report now using the saved image path from the earlier TOOL RESULT." },
+        ];
+        continue;
+      }
       const label = describeTool(tool, arg);
       reportProgress(label);
       let result;
@@ -499,12 +520,16 @@ export default function ZazuPanel() {
         ? "\n\nNOTE: this is the exact same tool call as last turn. If it failed before, repeating it will not change the result — try a different approach, or deliver your final report now."
         : "";
       lastToolSig = toolSig;
+      if (tool === "IMAGE") imagesGenerated++;
       steps.push({ label, output: result.slice(0, 1200) });
       reportProgress(`Finished ${label}`);
+      const nextStep = tool === "IMAGE"
+        ? "An image was generated. Do not generate another one: report the saved path in your final report and stop."
+        : "Continue the task and report what actually succeeded.";
       history = [
         ...history,
         { role: "assistant", content: turn },
-        { role: "user", content: `TOOL RESULT (${tool}: ${arg.trim()}):\n${result.slice(0, MAX_TOOL_RESULT)}${repeatWarn}\n\nContinue the task and report what actually succeeded.` },
+        { role: "user", content: `TOOL RESULT (${tool}: ${arg.trim()}):\n${result.slice(0, MAX_TOOL_RESULT)}${repeatWarn}\n\n${nextStep}` },
       ];
     }
 
@@ -543,6 +568,7 @@ export default function ZazuPanel() {
     setIsStreaming(true);
     setStatus("working");
     stopTts();
+    clearTtsState();
     setAgentBusy("zazu", true, "panel");
 
     addMessage("user", text);
@@ -562,6 +588,8 @@ export default function ZazuPanel() {
       let lastTurnSig = "";
       let turnRepeats = 0;
       let lastToolSig = "";
+      let imagesGenerated = 0;
+      let imageRefused = false;
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         if (controller.signal.aborted) throw new DOMException("Stopped by user", "AbortError");
         // --- one model turn ---
@@ -705,6 +733,16 @@ export default function ZazuPanel() {
         }
 
         const [, tool, arg] = toolMatch;
+        if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
+          if (imageRefused) break;
+          imageRefused = true;
+          history = [
+            ...history,
+            { role: "assistant", content: turn },
+            { role: "user", content: "You already generated an image for this request. Do NOT call IMAGE again or create variations. Give the user one concise final report now using the saved image path from the earlier TOOL RESULT." },
+          ];
+          continue;
+        }
         const toolSig = `${tool}:${arg.replace(/\s+/g, " ").trim().toLowerCase()}`;
         let result;
         try {
@@ -712,6 +750,7 @@ export default function ZazuPanel() {
         } catch (err) {
           result = `TOOL ERROR: ${err.message}`;
         }
+        if (tool === "IMAGE" && !result.startsWith("TOOL ERROR:")) imagesGenerated++;
         const repeatWarn = toolSig === lastToolSig
           ? "\n\nNOTE: this is the exact same tool call as last turn. If it failed before, repeating it will not change the result — try a different approach (for example [[LIST: Projects]] to find the right path first), or deliver your final report now."
           : "";
@@ -735,7 +774,9 @@ export default function ZazuPanel() {
             content:
               `${`TOOL RESULT (${tool}: ${arg.trim()}):\n${result.slice(0, MAX_TOOL_RESULT)}`}${repeatWarn}\n\n` +
               (delegationResults.length ? `SPECIALIST RESULTS:\n${delegationResults.join("\n\n").slice(0, MAX_TOOL_RESULT)}\n\n` : "") +
-              `Continue. Either run the next single tool tag, or deliver one concise final report of what was completed.`,
+              (tool === "IMAGE"
+                ? "An image was generated. Do not generate another one: report the saved path in your final report and stop."
+                : "Continue. Either run the next single tool tag, or deliver one concise final report of what was completed."),
           },
         ];
       }
@@ -820,13 +861,17 @@ export default function ZazuPanel() {
     if (!plain) return;
     const engine = settingsRef.current.ttsEngine || "kokoro";
     setStatus("speaking");
+    ttsActiveRef.current = true; // mute the mic while he talks
+    const speechDone = () => {
+      ttsActiveRef.current = false;
+      ttsEndedAtRef.current = Date.now();
+      setStatus("idle");
+    };
 
     // Kokoro is English-locked; Polish text goes straight to the browser voice.
     if (engine === "kokoro" && !looksPolish(plain)) {
       try {
-        const handle = await speakKokoro(plain, {
-          onend: () => setStatus("idle"),
-        });
+        const handle = await speakKokoro(plain, { onend: speechDone });
         ttsHandleRef.current = handle;
         return;
       } catch {
@@ -835,9 +880,10 @@ export default function ZazuPanel() {
     }
     if (isTtsSupported()) {
       const utterance = speak(plain, { rate: 1.15, voicePref: settingsRef.current.ttsVoice || undefined });
-      if (utterance) utterance.onend = () => setStatus("idle");
+      if (utterance) utterance.onend = speechDone;
+      else speechDone();
     } else {
-      setStatus("idle");
+      speechDone();
     }
   }, []);
 
@@ -849,6 +895,7 @@ export default function ZazuPanel() {
     activeRequestRef.current?.abort();
     activeRequestRef.current = null;
     stopTts();
+    clearTtsState();
     setIsStreaming(false);
     pendingCommandRef.current = null;
     setStatus("stopped");
@@ -875,18 +922,41 @@ export default function ZazuPanel() {
   // ---------- Wake-word listener lifecycle ----------
   useEffect(() => {
     if (!wakeArmed) return;
-    // Support is pre-checked when arming (button click), so a missing handle
-    // only means the browser API disappeared â€” nothing to recover from here.
-    const handle = createWakeListener({
+    // Read the preference at arm time; switching it mid-listen takes effect
+    // the next time the mic is armed.
+    const keepListening = Boolean(loadUiSettings().keepListening);
+    wakeModeRef.current = { keepListening, requireWake: false };
+    const handlers = {
       wakeWord: settingsRef.current.wakeWord || ZAZU.wakeWord,
       onInterim: (t) => setHeardPreview(t),
       onHeard: (command) => {
         setHeardPreview("");
+        if (keepListening) {
+          // Stay armed, but from now on he must be addressed by name —
+          // otherwise his spoken reply would trigger another command.
+          wakeModeRef.current.requireWake = true;
+        } else {
+          setWakeArmed(false); // one arm = one command
+        }
         sendTaskRef.current?.(command);
       },
+      // Ignore audio while Zazu is talking (his own voice would be
+      // transcribed as a command), plus a short tail after he stops.
+      isMuted: () => ttsActiveRef.current || Date.now() - ttsEndedAtRef.current < 1500,
+      getRequireWake: () => wakeModeRef.current.requireWake,
       onError: (err) => setWakeError(`Speech error: ${err}`),
-    });
-    return () => handle?.stop?.();
+    };
+    // Browsers without a Web Speech engine (Opera, Brave, Firefox) fall back
+    // to MediaRecorder capture + proxy transcription (/api/transcribe).
+    const handle = (!isSttSupported() || isRecorderFallbackPreferred())
+      ? createRecorderWakeListener(handlers)
+      : createWakeListener(handlers);
+    if (!handle) {
+      setWakeError("Could not open the microphone in this browser.");
+      setWakeArmed(false);
+      return;
+    }
+    return () => handle.stop?.();
   }, [wakeArmed]);
 
   const rosterStatus = isStreaming
@@ -935,14 +1005,14 @@ export default function ZazuPanel() {
             aria-label={wakeArmed ? "Stop listening for a voice task" : "Listen for a voice task"}
             aria-pressed={wakeArmed}
             onClick={() => {
-              if (!wakeArmed && !isSttSupported()) {
-                setWakeError("Speech recognition is not supported in this browser.");
+              if (!wakeArmed && !canWakeListen()) {
+                setWakeError("Speech recognition is not available in this browser (and microphone recording is blocked).");
                 return;
               }
               setWakeError(null);
               setWakeArmed((v) => !v);
             }}
-            title={wakeArmed ? `Listening â€” say "${settings.wakeWord}, <task>"` : `Arm the mic: say "${settings.wakeWord}, <task>"`}
+            title={wakeArmed ? `Listening — say your command (or "${settings.wakeWord}, <task>")` : `Arm the mic: say your command (or "${settings.wakeWord}, <task>")`}
           >
             {wakeArmed ? <Ear size={14} /> : <Mic size={14} />}
           </button>
@@ -951,7 +1021,7 @@ export default function ZazuPanel() {
             aria-label={`${settings.voice ? "Turn off" : "Turn on"} ${settings.name || "agent"}'s voice`}
             aria-pressed={Boolean(settings.voice)}
             onClick={() => {
-              if (settings.voice) stopTts();
+              if (settings.voice) { stopTts(); clearTtsState(); }
               saveAgentSettings(activeAgentId, { ...settings, voice: !settings.voice });
             }}
             title={`Toggle ${settings.name || "agent"}'s voice`}

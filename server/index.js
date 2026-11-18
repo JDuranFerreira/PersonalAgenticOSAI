@@ -1175,7 +1175,7 @@ function canAgentWrite(agent, file) {
   const blocked = file.toLowerCase().split(path.sep).some((part) => ["node_modules", ".git", "dist"].includes(part));
   if (blocked) return false;
   if (agent === "coder") return pathInside(file, codeRoot) || pathInside(file, projectsRoot) || (pathInside(file, vaultRoot) && vaultCollection === "notes");
-  if (agent === "scriber") return pathInside(file, vaultRoot) && ["notes", "reports", "logs", "learning"].includes(vaultCollection);
+  if (agent === "scriber") return pathInside(file, vaultRoot) && ["notes", "reports", "logs", "learning", "search"].includes(vaultCollection);
   if (agent === "scout") return pathInside(file, vaultRoot) && ["learning", "reports", "search"].includes(vaultCollection);
   if (agent === "tutor") return pathInside(file, vaultRoot) && vaultCollection === "learning";
   return false;
@@ -1384,36 +1384,172 @@ function stripHtml(html) {
     .replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim();
 }
 
+// Search providers are tried in order; the first one returning results wins.
+// DuckDuckGo's HTML endpoint is sometimes unreachable from this machine, so
+// Bing and Mojeek are kept as fallbacks (scheduled routines depend on search).
+const SEARCH_PROVIDERS = [
+  // Keyless JSON job APIs from the installed web-search skill. General search
+  // engines are unreliable for job boards, so job-shaped queries go here first.
+  {
+    name: "Job APIs",
+    match: (q) => /\b(jobs?|vacan\w*|hiring|career|recruit)|justjoin|nofluff|bulldogjob|pracuj|remote\s+(developer|engineer)|(developer|engineer).*(remote|krak|warsz|poland)/i.test(q),
+    run: async (q) => {
+      const stop = new Set(["site", "nofluffjobs", "nofluffjobs.com", "bulldogjob", "bulldogjob.pl", "pracuj", "pracuj.pl", "justjoin", "remote", "job", "jobs", "poland", "krakow", "pl", "com", "www", "the"]);
+      const words = q.toLowerCase().split(/[^a-z0-9+#.]+/).filter((w) => w.length > 2 && !stop.has(w));
+      const kw = words.slice(0, 3).join(" ") || "developer";
+      const sources = [
+        { board: "Remotive", url: `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(kw)}&limit=20` },
+        { board: "Jobicy", url: `https://jobicy.com/api/v2/remote-jobs?count=20&tag=${encodeURIComponent(words[0] || kw)}` },
+        { board: "RemoteOK", url: "https://remoteok.com/api" },
+        { board: "Arbeitnow", url: "https://www.arbeitnow.com/api/job-board-api" },
+      ];
+      const settle = await Promise.allSettled(
+        sources.map(async (s) => {
+          const r = await fetch(s.url, {
+            headers: { "User-Agent": "Mozilla/5.0 (compatible; AgenticOS/1.0)", Accept: "application/json" },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (!r.ok) throw new Error(`${s.board} HTTP ${r.status}`);
+          const data = await r.json();
+          const list = Array.isArray(data) ? data : data.jobs || data.data || [];
+          return s.board === "Jobicy" ? list.map((j) => ({
+            title: j.jobTitle, url: j.url, company: j.companyName,
+            location: j.jobGeo, salary: j.jobSalaryMin ? `${j.jobSalaryMin}-${j.jobSalaryMax || ""}` : "", text: `${j.jobDescription || ""} ${(j.jobTags || []).join(" ")}`,
+          })) : list.map((j) => ({
+            title: j.title || j.position, url: j.url, company: j.company_name || j.company,
+            location: j.candidate_required_location || j.location, salary: j.salary || j.salary_min,
+            text: `${j.description || ""} ${(j.tags || []).join(" ")}`,
+          }));
+        }),
+      );
+      const esc = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const hasWord = (text, w) => new RegExp(`(^|[^a-z0-9+#])${esc(w)}([^a-z0-9+#]|$)`, "i").test(String(text || ""));
+      const specific = words.filter((w) =>
+        /^(unity|python|c#|csharp|typescript|javascript|java|golang|rust|php|ruby|react|vue|angular|devops|data|cloud|aws|azure|mobile|game|qa|sql|node|full.stack|backend|frontend)$/i.test(w));
+      const keys = specific.length ? specific : words;
+      const score = (job) => keys.reduce((n, w) =>
+        n + (hasWord(job.title, w) ? 2 : hasWord(job.text, w) ? 1 : 0), 0);
+      const jobs = settle.flatMap((s) => (s.status === "fulfilled" ? s.value : []))
+        .filter((j) => j.url && j.title)
+        .map((j) => ({ ...j, score: score(j) }))
+        .filter((j) => j.score >= (specific.length ? 2 : 1))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 8);
+      return jobs.map((j) => ({
+        title: j.title,
+        url: j.url,
+        snippet: [j.company, j.location, j.salary].filter(Boolean).join(" · ") + " (job API result)",
+      }));
+    },
+  },
+  {
+    name: "DuckDuckGo",
+    url: (q) => {
+      const u = new URL("https://html.duckduckgo.com/html/");
+      u.searchParams.set("q", q);
+      return u.href;
+    },
+    parse: (html) => {
+      const results = [];
+      for (const block of html.split(/result__body/).slice(1)) {
+        const link = block.match(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+        if (!link) continue;
+        let href = link[1].replaceAll("&amp;", "&");
+        try {
+          const linkUrl = new URL(href, "https://duckduckgo.com");
+          href = linkUrl.searchParams.get("uddg") || linkUrl.href;
+        } catch { continue; }
+        const snippet = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/[^>]+>/i);
+        results.push({ title: stripHtml(link[2]), url: href, snippet: snippet ? stripHtml(snippet[1]) : "" });
+        if (results.length >= 8) break;
+      }
+      return results;
+    },
+  },
+  {
+    name: "Bing",
+    url: (q) => {
+      const u = new URL("https://www.bing.com/search");
+      u.searchParams.set("q", q);
+      return u.href;
+    },
+    parse: (html) => {
+      const results = [];
+      for (const block of html.split(/class="b_algo/).slice(1)) {
+        const link = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+        if (!link) continue;
+        let href = link[1].replaceAll("&amp;", "&");
+        try {
+          // Bing wraps targets in /ck/a?u=a1<base64url> — decode to the real site
+          // so Scout's FETCH gets the job page, not a Bing redirect.
+          const wrapped = new URL(href, "https://www.bing.com").searchParams.get("u");
+          if (wrapped?.startsWith("a1")) {
+            const b64 = wrapped.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+            const decoded = Buffer.from(b64, "base64").toString("utf8");
+            if (/^https?:\/\//i.test(decoded)) href = decoded;
+          } else {
+            href = new URL(href, "https://www.bing.com").href;
+          }
+        } catch { /* keep the original link */ }
+        const snippet = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+        results.push({ title: stripHtml(link[2]), url: href, snippet: snippet ? stripHtml(snippet[1]) : "" });
+        if (results.length >= 8) break;
+      }
+      return results;
+    },
+  },
+  {
+    name: "Mojeek",
+    url: (q) => {
+      const u = new URL("https://www.mojeek.com/search");
+      u.searchParams.set("q", q);
+      return u.href;
+    },
+    parse: (html) => {
+      const results = [];
+      for (const block of html.split(/class="results-standard/).slice(1)) {
+        const link = block.match(/<a[^>]*class="ob"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i)
+          || block.match(/<a[^>]*href="([^"]+)"[^>]*class="ob"[^>]*>([\s\S]*?)<\/a>/i);
+        if (!link) continue;
+        const snippet = block.match(/<p[^>]*class="s"[^>]*>([\s\S]*?)<\/p>/i);
+        results.push({
+          title: stripHtml(link[2]),
+          url: new URL(link[1].replaceAll("&amp;", "&"), "https://www.mojeek.com").href,
+          snippet: snippet ? stripHtml(snippet[1]) : "",
+        });
+        if (results.length >= 8) break;
+      }
+      return results;
+    },
+  },
+];
+
 app.get("/api/web/search", async (req, res) => {
   const query = String(req.query.q || "").trim();
   if (!query) return res.json({ results: [] });
-  try {
-    const url = new URL("https://html.duckduckgo.com/html/");
-    url.searchParams.set("q", query.slice(0, 300));
-    const response = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; AgenticOS/1.0)" },
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!response.ok) throw new Error(`Search provider returned ${response.status}`);
-    const html = (await response.text()).slice(0, 2_000_000);
-    const results = [];
-    for (const block of html.split(/result__body/).slice(1)) {
-      const link = block.match(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-      if (!link) continue;
-      let href = link[1].replaceAll("&amp;", "&");
-      try {
-        const linkUrl = new URL(href, "https://duckduckgo.com");
-        href = linkUrl.searchParams.get("uddg") || linkUrl.href;
-      } catch { continue; }
-      const title = stripHtml(link[2]);
-      const snippetMatch = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/[^>]+>/i);
-      results.push({ title, url: href, snippet: snippetMatch ? stripHtml(snippetMatch[1]) : "" });
-      if (results.length >= 8) break;
+  const errors = [];
+  for (const provider of SEARCH_PROVIDERS) {
+    if (provider.match && !provider.match(query)) continue;
+    try {
+      let results;
+      if (provider.run) {
+        results = await provider.run(query);
+      } else {
+        const response = await fetch(provider.url(query.slice(0, 300)), {
+          headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
+          signal: AbortSignal.timeout(9000),
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const html = (await response.text()).slice(0, 2_000_000);
+        results = provider.parse(html);
+      }
+      if (results.length) return res.json({ results, provider: provider.name });
+      errors.push(`${provider.name}: no results parsed`);
+    } catch (err) {
+      errors.push(`${provider.name}: ${err.message}`);
     }
-    res.json({ results });
-  } catch (err) {
-    res.status(502).json({ error: `Web search failed: ${err.message}` });
   }
+  res.status(502).json({ error: `Web search failed (${errors.join("; ")})` });
 });
 
 // Follow redirects manually so every hop is re-validated against the SSRF
@@ -1798,7 +1934,7 @@ app.get("/api/overview", (_req, res) => {
     "- agents — distinctive agent profiles, model settings, fixed tool permissions, and editable installed-skill assignments.",
     "- health — model health dashboard: every model Agentic OS can reach (OpenRouter, opencode Zen, Hermes/Nous Portal, Ollama), provider key status, rate-limit cooldowns, live usage activity, and a \"Sync free models\" button that re-fetches each provider's free-model catalog. If the user asks which models exist, which are free vs paid, or why a model failed, point them here or summarize it.",
     "- routines — scheduled tasks you execute automatically in the background (with or without browser open). Each routine has a name, a self-contained prompt, a schedule (daily or monthly on a chosen day, with any set of hours), an agent (you or a specialist), and an enable toggle. You run routines with your full tool loop and can delegate to specialists; every run is briefed and logged to Vault/Logs/Routines. When the user asks for a recurring task in chat (\"every morning do X\", \"monthly on the 1st do Y\"), CREATE it directly with the [[ROUTINE: description]] tool — do not just point them at the tab. The user can also add or edit routines by hand on that tab, or use its \"Ask Zazu\" button to have a draft opened in the editor for review.",
-    "- vault — the Vault document store (Notes, Reports, Logs, Learning, Images).",
+    "- vault — the Vault document store (Notes, Reports, Logs, Learning, Search, Images).",
     "- calendar — calendar and reminders.",
     "- skills — skill library: browse C:\\AIAccess skills and assign installed skills to agents. Skills are instruction packs (e.g. web-search, pdf, code-review) that are loaded into an assigned agent's prompt to make it better at that kind of work — they are knowledge, not extra tools. Scout ships with the web-search skill by default; you can suggest the user assign more skills on the Skills tab when a task matches one (e.g. \"there's a pdf skill that would help here\").",
     "The Skills tab shows two groups: the read-only library at C:\\AIAccess\\Skills and what is installed into this project (C:\\AIAssistant\\AIAccess\\Skills). Installing a skill copies it into the project; assigning it to an agent makes that agent use it. The web-search skill teaches efficient web searching (good queries, picking primary sources/JSON APIs, saving results into the Vault) — recommend it for any research-heavy task.",
@@ -2036,9 +2172,101 @@ app.post("/api/voice/synthesize", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Cloudflare Workers AI text-to-image models. API calls use account credentials
-// loaded only by the local proxy; generated files are written to Vault/Images.
+// Speech-to-text: audio recorded in the browser (MediaRecorder webm/opus) is
+// transcribed by Zazu's local voice service (faster-whisper, port 8765 —
+// fully offline). STT_PROVIDER: "auto" (default) uses local first and falls
+// back to Cloudflare Workers AI Whisper when the voice service is down;
+// "local" and "cloudflare" force one side.
 // ---------------------------------------------------------------------------
+const STT_PROVIDER = (env.STT_PROVIDER || "auto").toLowerCase();
+
+app.post("/api/transcribe", express.raw({ type: "*/*", limit: "25mb" }), async (req, res) => {
+  const audio = req.body;
+  if (!Buffer.isBuffer(audio) || audio.length < 512) {
+    return res.status(400).json({ error: "Raw audio body is required" });
+  }
+  const contentType = req.headers["content-type"] || "audio/webm";
+
+  if (STT_PROVIDER === "local" || STT_PROVIDER === "auto") {
+    try {
+      const r = await voiceService("/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body: audio,
+      }, 60000);
+      if (r.ok) {
+        const data = await r.json();
+        return res.json({ ok: true, provider: "local", text: String(data?.text || "").trim() });
+      }
+      if (STT_PROVIDER === "local") {
+        const message = (await r.text()).slice(0, 300);
+        return res.status(r.status === 503 ? 503 : 502).json({ error: `local STT ${r.status}: ${message}` });
+      }
+      console.warn(`local STT unavailable (HTTP ${r.status}); falling back to Cloudflare`);
+    } catch (err) {
+      if (STT_PROVIDER === "local") {
+        return res.status(502).json({ error: `voice service unreachable: ${err.message}` });
+      }
+      console.warn(`voice service unreachable (${err.message}); falling back to Cloudflare`);
+    }
+  }
+
+  if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_API_TOKEN) {
+    return res.status(503).json({ error: "No STT provider available: the voice service (port 8765) is down and Cloudflare Workers AI is not configured." });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    // Preserve the model ID's slash separators: Cloudflare's REST route is
+    // /ai/run/@cf/provider/model (not one encoded path segment).
+    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(CLOUDFLARE_ACCOUNT_ID)}/ai/run/@cf/openai/whisper`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}`,
+        "Content-Type": contentType,
+      },
+      body: audio,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const message = (await response.text()).slice(0, 1200);
+      throw new Error(`Cloudflare ${response.status}: ${message}`);
+    }
+    const data = await response.json();
+    res.json({ ok: true, provider: "cloudflare", text: String(data?.result?.text || "").trim() });
+  } catch (err) {
+    console.error("Cloudflare transcription failed:", err.message);
+    res.status(502).json({ error: `Transcription failed: ${err.message}` });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Text-to-image models. Cloudflare Workers AI is the primary provider; when it
+// is unconfigured or hits its quota, generation falls back to the local ComfyUI
+// FLUX.2 Klein 4B served on 127.0.0.1:8188. All images land in Vault/Images.
+// ---------------------------------------------------------------------------
+const COMFYUI_URL = (process.env.COMFYUI_URL || "http://127.0.0.1:8188").replace(/\/+$/, "");
+const LOCAL_IMAGE_MODEL = {
+  id: "local-flux-2-klein-4b",
+  label: "FLUX.2 Klein 4B (Local)",
+  provider: "local",
+  note: "runs on this machine via ComfyUI - no cloud quota",
+  timeout_s: 600,
+};
+let cloudflareLimitedUntil = 0;
+function cloudflareIsLimited() {
+  return Date.now() < cloudflareLimitedUntil;
+}
+function markCloudflareLimited() {
+  // Cloudflare's free neuron allocation resets at midnight; skip it until then.
+  const reset = new Date();
+  reset.setHours(24, 1, 0, 0);
+  cloudflareLimitedUntil = reset.getTime();
+}
+
 const IMAGE_MODELS = [
   {
     id: "flux-2-klein-4b",
@@ -2121,34 +2349,23 @@ const IMAGE_MODELS = [
     multipart: false,
     timeout_s: 180,
   },
+  LOCAL_IMAGE_MODEL,
 ];
 
 app.get("/api/image/models", (_req, res) => {
   const configured = Boolean(CLOUDFLARE_ACCOUNT_ID && CLOUDFLARE_API_TOKEN);
   res.json({
-    models: IMAGE_MODELS.map((m) => ({ ...m, available: configured })),
+    models: IMAGE_MODELS.map((m) => ({ ...m, available: m.provider === "local" || configured })),
     configured,
+    cloudflareLimited: cloudflareIsLimited(),
+    localAvailable: true,
+    fallbackModelId: LOCAL_IMAGE_MODEL.id,
     keys: { CLOUDFLARE_ACCOUNT_ID: Boolean(CLOUDFLARE_ACCOUNT_ID), CLOUDFLARE_API_TOKEN: Boolean(CLOUDFLARE_API_TOKEN) },
-    source: "Cloudflare Workers AI",
+    source: "Cloudflare Workers AI + local ComfyUI",
   });
 });
 
-app.post("/api/image/generate", async (req, res) => {
-  const { modelId, prompt, width = 1024, height = 1024 } = req.body || {};
-  const model = IMAGE_MODELS.find((item) => item.id === modelId);
-  const cleanPrompt = String(prompt || "").trim();
-  const w = Number(width);
-  const h = Number(height);
-  if (!model) return res.status(400).json({ error: "Choose a supported Cloudflare image model" });
-  if (!cleanPrompt) return res.status(400).json({ error: "Image prompt is required" });
-  if (cleanPrompt.length > 4000) return res.status(400).json({ error: "Prompt must be 4000 characters or less" });
-  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 256 || h < 256 || w > 1920 || h > 1920) {
-    return res.status(400).json({ error: "Image dimensions must be integers between 256 and 1920 pixels" });
-  }
-  if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_API_TOKEN) {
-    return res.status(503).json({ error: "Cloudflare Workers AI is not configured. Check the project server's Cloudflare credentials." });
-  }
-
+async function generateWithCloudflare(model, cleanPrompt, w, h) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), model.timeout_s * 1000);
   try {
@@ -2171,7 +2388,9 @@ app.post("/api/image/generate", async (req, res) => {
     if (!response.ok) {
       const message = (await response.text()).slice(0, 1200);
       console.error(`Cloudflare image model ${model.id} returned HTTP ${response.status}: ${message}`);
-      throw new Error(`Cloudflare ${response.status}: ${message}`);
+      const err = new Error(`Cloudflare ${response.status}: ${message}`);
+      err.status = response.status;
+      throw err;
     }
 
     const contentType = response.headers.get("content-type") || "";
@@ -2188,19 +2407,141 @@ app.post("/api/image/generate", async (req, res) => {
       imageType = "image/png";
     }
     if (!imageBuffer?.length || imageBuffer.length > 30 * 1024 * 1024) throw new Error("Generated image is empty or exceeds 30 MB");
-
-    const extension = /jpe?g/i.test(imageType) ? "jpg" : /webp/i.test(imageType) ? "webp" : "png";
-    const filename = `artist-${Date.now()}-${randomUUID().slice(0, 8)}.${extension}`;
-    const relativePath = `Vault/Images/${filename}`;
-    const output = path.join(AIACCESS_ROOT, "Vault", "Images", filename);
-    await fsp.mkdir(path.dirname(output), { recursive: true });
-    await fsp.writeFile(output, imageBuffer);
-    res.json({ ok: true, modelId: model.id, model: model.label, path: relativePath, bytes: imageBuffer.length });
-  } catch (err) {
-    console.error(`Cloudflare image generation failed for ${model.id}:`, err.message);
-    res.status(502).json({ error: `Image generation failed: ${err.message}` });
+    return { buffer: imageBuffer, contentType: imageType };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function generateWithComfyUI(cleanPrompt, w, h) {
+  // Flux latents use 16-pixel multiples; FLUX.2 Klein 4B is distilled (4 steps, cfg 1).
+  const width = Math.max(256, Math.min(1920, Math.round(w / 16) * 16));
+  const height = Math.max(256, Math.min(1920, Math.round(h / 16) * 16));
+  const workflow = {
+    "1": { class_type: "UNETLoader", inputs: { unet_name: "flux-2-klein-4b-fp8.safetensors", weight_dtype: "default" } },
+    "2": { class_type: "CLIPLoader", inputs: { clip_name: "qwen_3_4b_fp4_flux2.safetensors", type: "flux2", device: "default" } },
+    "3": { class_type: "VAELoader", inputs: { vae_name: "flux2-vae.safetensors" } },
+    "4": { class_type: "CLIPTextEncode", inputs: { text: cleanPrompt, clip: ["2", 0] } },
+    "5": { class_type: "ConditioningZeroOut", inputs: { conditioning: ["4", 0] } },
+    "6": { class_type: "CFGGuider", inputs: { model: ["1", 0], positive: ["4", 0], negative: ["5", 0], cfg: 1 } },
+    "7": { class_type: "RandomNoise", inputs: { noise_seed: Math.floor(Math.random() * 2 ** 53) } },
+    "8": { class_type: "KSamplerSelect", inputs: { sampler_name: "euler" } },
+    "9": { class_type: "Flux2Scheduler", inputs: { steps: 4, width, height } },
+    "10": { class_type: "EmptyFlux2LatentImage", inputs: { width, height, batch_size: 1 } },
+    "11": { class_type: "SamplerCustomAdvanced", inputs: { noise: ["7", 0], guider: ["6", 0], sampler: ["8", 0], sigmas: ["9", 0], latent_image: ["10", 0] } },
+    "12": { class_type: "VAEDecode", inputs: { samples: ["11", 0], vae: ["3", 0] } },
+    "13": { class_type: "SaveImage", inputs: { images: ["12", 0], filename_prefix: "agentic-os" } },
+  };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOCAL_IMAGE_MODEL.timeout_s * 1000);
+  try {
+    const submit = await fetch(`${COMFYUI_URL}/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: workflow, client_id: randomUUID() }),
+      signal: controller.signal,
+    });
+    if (!submit.ok) throw new Error(`ComfyUI ${submit.status}: ${(await submit.text()).slice(0, 800)}`);
+    const { prompt_id: promptId } = await submit.json();
+    if (!promptId) throw new Error("ComfyUI did not return a prompt id");
+
+    while (!controller.signal.aborted) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const historyRes = await fetch(`${COMFYUI_URL}/history/${encodeURIComponent(promptId)}`, { signal: controller.signal });
+      if (!historyRes.ok) throw new Error(`ComfyUI history request failed (${historyRes.status})`);
+      const entry = (await historyRes.json())[promptId];
+      if (!entry) continue;
+      const status = entry.status || {};
+      if (status.status_str === "error") {
+        const detail = (status.messages || []).find((m) => Array.isArray(m) && m[0] === "execution_error")?.[1];
+        throw new Error(`ComfyUI: ${detail?.exception_message || JSON.stringify(status.messages || []).slice(0, 800)}`);
+      }
+      if (status.completed) {
+        const image = entry.outputs?.["13"]?.images?.[0];
+        if (!image) throw new Error("ComfyUI returned no image");
+        const viewUrl = `${COMFYUI_URL}/view?filename=${encodeURIComponent(image.filename)}&subfolder=${encodeURIComponent(image.subfolder || "")}&type=${encodeURIComponent(image.type || "output")}`;
+        const imageRes = await fetch(viewUrl, { signal: controller.signal });
+        if (!imageRes.ok) throw new Error(`ComfyUI image fetch failed (${imageRes.status})`);
+        const buffer = Buffer.from(await imageRes.arrayBuffer());
+        if (!buffer.length || buffer.length > 30 * 1024 * 1024) throw new Error("Generated image is empty or exceeds 30 MB");
+        return { buffer, contentType: imageRes.headers.get("content-type") || "image/png" };
+      }
+    }
+    throw new Error("ComfyUI generation timed out");
+  } catch (err) {
+    if (controller.signal.aborted && err.name === "AbortError") throw new Error("ComfyUI generation timed out");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function saveGeneratedImage(buffer, contentType) {
+  const extension = /jpe?g/i.test(contentType) ? "jpg" : /webp/i.test(contentType) ? "webp" : "png";
+  const filename = `artist-${Date.now()}-${randomUUID().slice(0, 8)}.${extension}`;
+  const relativePath = `Vault/Images/${filename}`;
+  const output = path.join(AIACCESS_ROOT, "Vault", "Images", filename);
+  await fsp.mkdir(path.dirname(output), { recursive: true });
+  await fsp.writeFile(output, buffer);
+  return { relativePath, bytes: buffer.length };
+}
+
+app.post("/api/image/generate", async (req, res) => {
+  const { modelId, prompt, width = 1024, height = 1024 } = req.body || {};
+  const model = IMAGE_MODELS.find((item) => item.id === modelId);
+  const cleanPrompt = String(prompt || "").trim();
+  const w = Number(width);
+  const h = Number(height);
+  if (!model) return res.status(400).json({ error: "Choose a supported image model" });
+  if (!cleanPrompt) return res.status(400).json({ error: "Image prompt is required" });
+  if (cleanPrompt.length > 4000) return res.status(400).json({ error: "Prompt must be 4000 characters or less" });
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w < 256 || h < 256 || w > 1920 || h > 1920) {
+    return res.status(400).json({ error: "Image dimensions must be integers between 256 and 1920 pixels" });
+  }
+
+  let usedModel = model;
+  let fallback = null;
+  try {
+    let result;
+    if (model.provider === "local") {
+      result = await generateWithComfyUI(cleanPrompt, w, h);
+    } else if (!CLOUDFLARE_ACCOUNT_ID || !CLOUDFLARE_API_TOKEN) {
+      usedModel = LOCAL_IMAGE_MODEL;
+      fallback = "cloudflare-unconfigured";
+      result = await generateWithComfyUI(cleanPrompt, w, h);
+    } else if (cloudflareIsLimited()) {
+      usedModel = LOCAL_IMAGE_MODEL;
+      fallback = "cloudflare-limit";
+      result = await generateWithComfyUI(cleanPrompt, w, h);
+    } else {
+      try {
+        result = await generateWithCloudflare(model, cleanPrompt, w, h);
+      } catch (err) {
+        if (err.status === 429) markCloudflareLimited();
+        // Quota, server errors and network failures fall back to the local model.
+        // Other 4xx responses (e.g. a flagged prompt) are reported to the user.
+        if (err.status === 429 || (err.status && err.status >= 500) || !err.status) {
+          usedModel = LOCAL_IMAGE_MODEL;
+          fallback = err.status === 429 ? "cloudflare-limit" : "cloudflare-error";
+          result = await generateWithComfyUI(cleanPrompt, w, h);
+        } else {
+          throw err;
+        }
+      }
+    }
+    const saved = await saveGeneratedImage(result.buffer, result.contentType);
+    res.json({
+      ok: true,
+      modelId: usedModel.id,
+      model: usedModel.label,
+      provider: usedModel.provider,
+      path: saved.relativePath,
+      bytes: saved.bytes,
+      ...(fallback ? { fallback } : {}),
+    });
+  } catch (err) {
+    console.error(`Image generation failed (${model.id}):`, err.message);
+    res.status(502).json({ error: `Image generation failed: ${err.message}` });
   }
 });
 
@@ -2210,7 +2551,7 @@ const PORT = process.env.PORT || 5175;
 // Routines: scheduled tasks Zazu runs (or delegates) automatically.
 // Stored in AIAccess/Routines/routines.json; run logs go to Vault/Logs/Routines.
 // ---------------------------------------------------------------------------
-import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, DETAILS_RE } from "../src/agents/zazu.js";
+import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, DETAILS_RE, resolveSystem } from "../src/agents/zazu.js";
 
 const ROUTINES_FILE = path.join(AIACCESS_ROOT, "Routines", "routines.json");
 const ROUTINE_LOGS_DIR = path.join(AIACCESS_ROOT, "Vault", "Logs", "Routines");
@@ -2301,7 +2642,9 @@ async function routineChat(messages, { model = null, fallbackChain = "default", 
     } catch { /* ignore */ }
   }
   // Don't swallow a dead chain as an empty-but-"ok" run: surface the failure.
-  if (!out.trim() && fatal) throw new Error(`chat failed: ${fatal}`);
+  // A fatal stream event means the configured fallback chain could not produce
+  // a real answer — even partial tool tags are not a completed routine.
+  if (fatal) throw new Error(`chat failed: ${fatal}`);
   return out.trim();
 }
 
@@ -2406,9 +2749,9 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
 // per turn, result fed back, until a turn with no tags or the step budget.
 async function routineAgentLoop(agentId, task, extraSystem = "", signal) {
   const profile = agentId === "zazu"
-    ? { ...ZAZU, status: "ready", tools: ["LIST", "READ", "WRITE", "LEARN", "RECALL", "SEARCH", "FETCH", "CALENDAR", "PROJECTS", "ROUTINE", "SYNC"] }
+    ? ZAZU
     : FUTURE_AGENTS.find((a) => a.id === agentId) || { ...ZAZU };
-  let system = profile.system || "You are a helpful agent.";
+  let system = resolveSystem(profile, FUTURE_AGENTS) || "You are a helpful agent.";
   if (agentId !== "zazu") {
     system += profile.status === "ready"
       ? `\n\nYour available tool names are: ${(profile.tools || []).join(", ")}. Use only these tools. Emit only that single tag (WRITE uses [[WRITE: path]], complete contents, [[/WRITE]]). Keep the final response concise and state clearly what was completed.`
@@ -2510,11 +2853,26 @@ async function routineAgentLoop(agentId, task, extraSystem = "", signal) {
     const toolMatches = [...toolSource.matchAll(new RegExp(TOOL_RE.source, "gi"))];
     if (!writeMatch && toolMatches.length === 0) break; // final briefing
 
+    // Registry-enforced allow-list: the profile's tools are the only ones the
+    // loop will execute, so a misbehaving model cannot escalate (e.g. Zazu
+    // emitting WRITE or SEARCH/FETCH, which it no longer owns).
+    const allowed = profile.tools || [];
+    const denyTool = (name) =>
+      `TOOL ERROR: ${name.toUpperCase()} is not available to this agent (allowed: ${allowed.join(", ") || "none"}).`;
+
     const results = [];
     if (writeMatch) {
-      results.push(`WRITE ${writeMatch[1]} → ${await runRoutineTool("WRITE", writeMatch[1], writeMatch[2] || "", agentId)}`);
+      if (allowed.includes("WRITE")) {
+        results.push(`WRITE ${writeMatch[1]} → ${await runRoutineTool("WRITE", writeMatch[1], writeMatch[2] || "", agentId)}`);
+      } else {
+        results.push(`WRITE: ${writeMatch[1].trim()}\n${denyTool("WRITE")}`);
+      }
     }
     for (const m of toolMatches) {
+      if (!allowed.includes(m[1].toUpperCase())) {
+        results.push(`${m[1]}: ${m[2].trim()}\n${denyTool(m[1])}`);
+        continue;
+      }
       const result = await runRoutineTool(m[1], m[2], "", agentId);
       results.push(`${m[1]}: ${m[2].trim()}\n${String(result).slice(0, 4000)}`);
     }
@@ -2532,8 +2890,14 @@ async function routineAgentLoop(agentId, task, extraSystem = "", signal) {
       { role: "user", content: `TOOL RESULTS:\n${results.join("\n\n---\n\n").slice(0, 12000)}${repeatWarn}\n\nContinue. Either run the next tool tag(s), or deliver one concise final briefing.` },
     ];
   }
-  // Strip agent tags from the final text for storage
-  return (lastTurn || "").replace(DELEGATE_RE, "").replace(WRITE_RE, "").replace(TOOL_RE, "").split(DETAILS_RE)[0].trim();
+  // Strip agent tags from the final text for storage (globally — a single
+  // replace left later tags in the output and hid failed runs as "briefings").
+  return (lastTurn || "")
+    .replace(new RegExp(DELEGATE_RE.source, "gi"), "")
+    .replace(new RegExp(WRITE_RE.source, "gi"), "")
+    .replace(new RegExp(TOOL_RE.source, "gi"), "")
+    .split(DETAILS_RE)[0]
+    .trim();
 }
 
 // Skills assigned to an agent for background runs. The browser keeps
@@ -2573,9 +2937,7 @@ async function executeRoutine(routine, trigger = "schedule") {
       routine.agent || "zazu",
       `Scheduled routine "${routine.name}" (trigger: ${trigger}).\n\n${routine.prompt}`,
     );
-    run.status = "ok";
-    run.output = output.slice(0, 20000);
-    // Persist a readable log into the Vault so agents and the Vault tab can read it
+    // Save the log first, even for a bad result — it is the diagnostic trail.
     try {
       fs.mkdirSync(ROUTINE_LOGS_DIR, { recursive: true });
       const stamp = startedAt.replace(/[:.]/g, "-").slice(0, 19);
@@ -2584,6 +2946,23 @@ async function executeRoutine(routine, trigger = "schedule") {
       fs.writeFileSync(logPath, `# Routine: ${routine.name}\n\n- Run: ${startedAt} (${trigger})\n- Schedule: ${describeSchedule(routine.schedule || {})}\n\n${output}\n`);
       run.logFile = logPath;
     } catch { /* log write is best-effort */ }
+
+    // A run is only "ok" if the model produced a final briefing. Leftover tool
+    // tags, empty text or raw <tool_call> markup mean the chain exhausted its
+    // retries or the model never wrapped up — report that honestly.
+    const plain = String(output || "")
+      .replace(new RegExp(DELEGATE_RE.source, "gi"), "")
+      .replace(new RegExp(WRITE_RE.source, "gi"), "")
+      .replace(new RegExp(TOOL_RE.source, "gi"), "")
+      .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, "")
+      .trim();
+    if (plain.length < 40 || /^\[?\[?[A-Z]+:/m.test(plain)) {
+      run.status = "error";
+      run.error = "No usable final briefing (model chain exhausted, rate-limited, or stuck emitting tool tags). See log.";
+    } else {
+      run.status = "ok";
+      run.output = output.slice(0, 20000);
+    }
   } catch (err) {
     run.status = "error";
     run.error = String(err.message || err).slice(0, 500);
@@ -2637,7 +3016,7 @@ async function buildRoutineDraft(description) {
   const system = `You translate the user's plain-language description into ONE JSON routine object. Respond with ONLY a fenced json code block containing:
 {"name": "short name", "prompt": "the exact instruction Zazu should execute on each run (self-contained, includes what to produce and where to save results)", "schedule": {"type": "daily"|"monthly", "hours": [0-23...], "minute": 0-59, "dayOfMonth": 1-28}, "agent": "zazu"|"coder"|"scriber"|"scout"|"artist"}
 Rules: hours are 24h server-local time (timezone: ${tz}). "monthly" requires dayOfMonth; "daily" ignores it. The prompt must be a complete standalone instruction — assume Zazu starts fresh with no conversation context. If the time is ambiguous, pick the most sensible default. No commentary outside the json block.
-Write permissions: only Coder (AgenticOS code, Projects) and Scriber (Vault/Notes, Reports, Logs, Learning) and Scout (Vault/Learning, Reports, Search) may save files. Zazu itself CANNOT write files — so if the routine must save a report or note into the Vault, the prompt must instruct Zazu to delegate the save with [DELEGATE: Scriber — save the following report to <path>: <content guidance>]. Keep the JSON valid.`;
+Write permissions: only Coder (AgenticOS code, Projects) and Scriber (Vault/Notes, Reports, Logs, Learning, Search) and Scout (Vault/Learning, Reports, Search) may save files. Zazu itself CANNOT write files — so if the routine must save a report or note into the Vault, the prompt must instruct Zazu to delegate the save with [DELEGATE: Scriber — save the following report to <path>: <content guidance>]. Keep the JSON valid.`;
   const reply = await routineChat([
     { role: "system", content: system },
     { role: "user", content: description },

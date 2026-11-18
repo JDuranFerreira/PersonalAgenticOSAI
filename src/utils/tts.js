@@ -5,7 +5,6 @@
  ========================================================================== */
 
 let synth = null;
-let utterance = null;
 
 export function isTtsSupported() {
   return typeof window !== "undefined" && "speechSynthesis" in window;
@@ -100,15 +99,12 @@ export function speak(text, { rate = 1, pitch = 1, voicePref = null } = {}) {
     synth.speak(seg);
     handle.segments.push(seg);
   });
-  utterance = handle;
   return handle;
 }
-
 export function stopTts() {
   if (synth) {
     try { synth.cancel(); } catch {}
   }
-  utterance = null;
   // Also stop any Kokoro playback
   if (kokoroAudio) {
     try { kokoroAudio.pause(); } catch {}

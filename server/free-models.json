@@ -1,5 +1,5 @@
 {
-  "lastSync": "2026-11-16T08:00:30.700Z",
+  "lastSync": "2026-11-18T08:25:20.773Z",
   "providers": {
     "openrouter": [
       {
@@ -107,12 +107,6 @@
         "vision": true
       },
       {
-        "id": "glm-5.3-flash-free",
-        "label": "GLM-5.3-Flash Free",
-        "context": 200000,
-        "vision": true
-      },
-      {
         "id": "longcat-2.5-free",
         "label": "LongCat 2.5 Free",
         "context": 1000000,
@@ -155,12 +149,6 @@
         "vision": false
       },
       {
-        "id": "minimax-m3.1-flash-free",
-        "label": "MiniMax M3.1 Flash Free",
-        "context": 1000000,
-        "vision": true
-      },
-      {
         "id": "hy4-flash-free",
         "label": "Hy4 flash Free",
         "context": 1048576,
@@ -173,6 +161,12 @@
         "label": "Solar Mini 4",
         "context": 524288,
         "vision": false
+      },
+      {
+        "id": "tencent/hy4-flash:free",
+        "label": "Hy4 flash",
+        "context": 1048576,
+        "vision": true
       },
       {
         "id": "stepfun/step-3.7-flash:free",
