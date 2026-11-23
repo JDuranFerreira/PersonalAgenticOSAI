@@ -9,20 +9,23 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { speak, speakKokoro, stopTts, isTtsSupported, getVoices, looksPolish } from "../utils/tts";
 import { startListening, stopListening, isSttSupported } from "../utils/stt";
 import {
-  streamChat, readSkill, fsList, fsRead, fsWrite, bashShell, webSearch, webFetch,
+  streamChat, readSkill, fsList, fsRead, fsWrite, fsMove, bashShell, webSearch, webFetch,
   fetchProjects, learnNote, calendarList, calendarCreate, createRoutineFromDescription,
   syncFreeModels, generateCloudImage, fsRawUrl, MODELS, fetchModelCatalog, onCatalogInvalidated,
   ragQuery,
 } from "../utils/api";
 import { prepareAttachment } from "../utils/attachments";
+import { messagesHaveImages } from "../utils/messageContent";
 import Message from "./Message";
 import MessageInput from "./MessageInput";
 import StatusIndicator from "./StatusIndicator";
 import ApprovalPrompt from "./ApprovalPrompt";
 import ConversationHistory from "./ConversationHistory";
 import ModelSelector from "./ModelSelector";
-import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, resolveSystem } from "../agents/zazu";
-import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT } from "../agents/settings";
+import { ZAZU, FUTURE_AGENTS, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, resolveSystem } from "../agents/zazu";
+import { AGENTS, renderSystem, listSpecialists } from "../agents/index";
+import { parseTurn, visibleText, stripFabricatedToolOutput } from "../protocol/parse";
+import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT, LOCAL_IMAGE_MODEL_ID } from "../agents/settings";
 import { CONVERSATIONS_UPDATED_EVENT } from "../utils/delegationConversations";
 import { VAULT_OPEN_EVENT, VAULT_PENDING_KEY } from "../utils/vaultEvents";
 import { setAgentBusy } from "../utils/agentActivity";
@@ -34,15 +37,22 @@ const STORAGE_KEY = "agentic_os_conversations";
 const ACTIVE_AGENT_KEY = "agentic_os_chat_agent";
 const CHAT_TOOL_LIMIT = 35;
 const MAX_IMAGES_PER_TURN = 1; // free models otherwise keep emitting IMAGE tags for "variations"
-const MAX_CHAT_TOOL_RESULT = 4000;
+const MAX_CHAT_TOOL_RESULT = 64 * 1024; // full READ fits (server caps a read at 60 KB)
+const AGENT_MAX_TOKENS = 32768;   // enough output for a whole-file WRITE
 // Window the transcript sent to the model: unbounded history eventually
 // breaks the provider's context limit and slows every turn.
 const MAX_HISTORY_MESSAGES = 30;
 // Zazu's tool allow-list comes from the registry definition (agents/zazu.js) —
 // the orchestrator coordinates and never runs a shell.
-const ZAZU_CHAT_TOOLS = [...ZAZU.tools];
 const CHAT_VALID_TABS = ["chat", "agents", "health", "routines", "vault", "calendar", "skills", "projects", "security"];
 const NAVIGATE_EVENT = "agentic_os_navigate";
+// Chat-specific rules layered on top of the registry-composed system prompt.
+// renderSystem supplies CONTEXT, the tool protocol, the tool list, BASH rules
+// and the shared reporting contract; these two rules are the only ones that
+// differ between the chat surface and the task panel.
+const CHAT_RULES = `CHAT RULES
+- Delegation is not available in this chat. Use your direct tools, or tell the user to select a specialist from the "Chat as" menu.
+- If you need consent before continuing, include [ACTION: short description] on its own line and wait. Approval continues the turn with your scoped tools available; it does not bypass their permission limits.`;
 
 function validAgentId(id) {
   return id === "zazu" || FUTURE_AGENTS.some((agent) => agent.id === id);
@@ -106,8 +116,10 @@ function compactTurn(text) {
 }
 
 // Remove tool tags from displayed text; tool results live in the working log.
+// visibleText uses the same line scanner as parseTurn, so tags inside code
+// fences or backticks are kept as examples instead of being deleted.
 function stripToolTags(text) {
-  return String(text || "").replace(WRITE_RE, "").replace(TOOL_RE, "").trim();
+  return visibleText(text);
 }
 
 export default function Chat() {
@@ -149,6 +161,7 @@ export default function Chat() {
   // ---------- Refs for controllable streaming ----------
   const streamRef = useRef({ active: false, stopped: false, paused: false, resume: null });
   const requestControllerRef = useRef(null);
+  const toolConfirmRef = useRef(null); // resolves a pending destructive-tool confirmation
   const ttsUtteranceRef = useRef(null);
   const recognitionRef = useRef(null);
   const messagesEndRef = useRef(null);
@@ -478,6 +491,10 @@ export default function Chat() {
 
   function stopStreaming() {
     cancelActiveRequest();
+    if (toolConfirmRef.current) {
+      toolConfirmRef.current(false);
+      toolConfirmRef.current = null;
+    }
     setIsStopped(true);
     setIsStreaming(false);
     setStatus("stopped");
@@ -498,6 +515,7 @@ export default function Chat() {
     if (tool === "ROUTINE") return `Creating routine: ${arg.trim()}`;
     if (tool === "SYNC") return "Syncing free models";
     if (tool === "WRITE") return `Saved ${arg.trim()}`;
+    if (tool === "MOVE") return `Move ${arg.trim()}`;
     if (tool === "BASH") return `Ran shell command: ${arg.trim()}`;
     if (tool === "SEARCH") return `Web search: ${arg.trim()}`;
     if (tool === "FETCH") return `Fetched ${arg.trim()}`;
@@ -509,9 +527,7 @@ export default function Chat() {
   }
 
   async function runChatTool(tool, arg, payload = "") {
-    const allowed = selectedAgentId === "zazu"
-      ? ZAZU_CHAT_TOOLS
-      : (FUTURE_AGENTS.find((agent) => agent.id === selectedAgentId)?.tools || []);
+    const allowed = (AGENTS[selectedAgentId] || AGENTS.zazu).tools;
     if (!allowed.includes(tool)) {
       return `TOOL ERROR: ${agentSettings.name} is not allowed to use ${tool}. Available tools: ${allowed.join(", ") || "none"}`;
     }
@@ -570,6 +586,14 @@ export default function Chat() {
         const saved = await fsWrite(arg.trim(), payload, selectedAgentId);
         return `Saved ${saved.bytes} bytes to ${saved.path}`;
       }
+      if (tool === "MOVE") {
+        const [srcRaw, dstRaw] = String(arg).split("->");
+        const src = (srcRaw || "").trim();
+        const dst = (dstRaw || "").trim();
+        if (!src || !dst) return "TOOL ERROR: Use [[MOVE: source -> destination]]";
+        const moved = await fsMove(src, dst, selectedAgentId);
+        return `Moved ${src} to ${moved.destination || dst}`;
+      }
       if (tool === "BASH") {
         const result = await bashShell(arg.trim(), undefined, selectedAgentId);
         const out = [result.stdout, result.stderr].filter(Boolean).join("\n").trim();
@@ -588,7 +612,7 @@ export default function Chat() {
       }
       if (tool === "IMAGE") {
         const image = await generateCloudImage({
-          modelId: loadAgentSettings("artist").imageModel || "flux-2-klein-9b",
+          modelId: loadAgentSettings("artist").imageModel || LOCAL_IMAGE_MODEL_ID,
           prompt: arg.trim(),
           width: 1024,
           height: 1024,
@@ -640,17 +664,18 @@ export default function Chat() {
   // explicitly is required for the same staleness reason, otherwise the query
   // would run against the PREVIOUS user message.
   async function buildHistory(extra = [], ragSourceText = null) {
-    const profile = selectedAgentId === "zazu" ? ZAZU : FUTURE_AGENTS.find((agent) => agent.id === selectedAgentId);
-    const basePrompt = agentSettings.system || resolveSystem(profile) || `You are ${agentSettings.name}, a helpful tutor and assistant.`;
-    const tools = selectedAgentId === "zazu" ? ZAZU_CHAT_TOOLS : (profile?.tools || []);
-    const toolPolicy = tools.length
-      ? `CHAT TOOLS: This Chat can execute only these tools: ${tools.join(", ")}. Emit at most one tool tag per turn, then stop and wait for its result; you will receive a TOOL RESULT message and another turn. Never claim success before the tool result confirms it. WRITE must use [[WRITE: path]], the complete file contents, then [[/WRITE]]. The server enforces each profile's write scope. ${tools.includes("BASH") ? "BASH runs ONE command in Windows cmd.exe — NOT bash: use dir, type, where, findstr, set; Unix commands (ls, cat, grep, pwd, head, tail) are not recognized and will fail. A failed command returns its exit code and stderr — read them and adjust instead of retrying the same command." : ""} ${selectedAgentId === "zazu" ? "In this Chat, do not emit DELEGATE tags; use your direct tools or tell the user to select a specialist from the Chat as menu." : ""}`
-      : "CHAT MODE LIMITS: This profile has no execution tools. Never claim to have changed files or performed external work; answer conversationally or recommend a tool-enabled profile.";
+    const profile = AGENTS[selectedAgentId] || AGENTS.zazu;
+    // The user's saved persona wins, but the registry still supplies the
+    // CONTEXT block, tool protocol, tool list, BASH rules and reporting
+    // contract — the same composition the task panel uses.
+    const composedProfile = { ...profile, system: () => agentSettings.system || resolveSystem(profile) };
+    const taskText = String(ragSourceText || [...messages].reverse().find((m) => m.role === "user")?.content || "").slice(0, 8000);
+    const composedSystem = renderSystem(composedProfile, { mode: "direct", task: taskText });
     const skillNotes = [];
-    for (const slug of [...new Set(agentSettings.skills || [])].slice(0, 8)) {
+    for (const slug of [...new Set(agentSettings.skills || [])]) {
       try {
         const skill = await readSkill(slug, "installed");
-        skillNotes.push(`### ${skill.name}\n${skill.content.slice(0, 12000)}`);
+        skillNotes.push(`### ${skill.name}\n${skill.content}`);
       } catch {
         // Unavailable skills are omitted; they never grant any tools.
       }
@@ -680,14 +705,12 @@ export default function Chat() {
     hist.push({
       role: "system",
       content:
-        `You are ${agentSettings.name}, a ${agentSettings.role} in Agentic OS. Follow this agent profile:\n\n${basePrompt}${skillPrompt}${ragPrompt}\n\n` +
-        `${toolPolicy} ` +
+        `You are ${agentSettings.name}, a ${agentSettings.role} in Agentic OS. Follow this agent profile:\n\n${composedSystem}${skillPrompt}${ragPrompt}\n\n` +
+        `${CHAT_RULES}\n` +
         "Never claim to have changed files, sent messages, searched the web, or performed external work unless the relevant tool returned success. " +
         "You are running inside a futuristic local chat interface. " +
         "Always reply in clean, well-structured Markdown: short paragraphs, headings when useful, " +
-        "bullet lists, and fenced code blocks with a language tag for any code. Keep replies focused and readable. " +
-        "If you need consent before continuing, include a tag on its own line like [ACTION: short description] and wait. " +
-        "Approval continues the turn with your scoped tools available; it does not bypass their permission limits.",
+        "bullet lists, and fenced code blocks with a language tag for any code. Keep replies focused and readable.",
     });
     const recent = messages
       .filter((m) => m.role === "user" || m.role === "agent")
@@ -708,21 +731,30 @@ export default function Chat() {
   // agent replies without tools or the in-chat step budget runs out. Tools are
   // the selected agent's own; skills never add permissions.
   async function executeToolTurns({ assistantMessage, initialContent, history, controller, onStreamed }) {
-    let content = initialContent;
+    // Never echo a model's invented tool results back into the conversation.
+    let content = stripFabricatedToolOutput(initialContent);
+    const profile = AGENTS[selectedAgentId] || AGENTS.zazu;
+    const parse = (text) => parseTurn(text, profile, { mode: "direct", delegates: listSpecialists() });
     const toolSteps = [];
     const toolTurns = []; // compact transcript of intermediate model turns
     const toolHistory = [...history];
+    // Image-bearing turns have to use the vision chain on every tool step,
+    // otherwise a local text-only Ollama model receives the image parts.
+    const fallbackChain = messagesHaveImages(history) ? "vision" : "default";
     // Repetition guards: free models sometimes parrot the same turn (and the
     // same failing tool call) forever — detect it and break the loop.
     let lastTurnSig = "";
     let turnRepeats = 0;
     let lastToolSig = "";
     let imagesGenerated = 0;
+    let errorStreak = 0;
     const workingLog = () =>
       `**Working**\n\n${toolSteps.map((s) => `- ${s}`).join("\n")}` +
       (toolTurns.length ? `\n\n**Turn transcript**\n\n${toolTurns.join("\n\n")}` : "");
 
     for (let iteration = 0; iteration < CHAT_TOOL_LIMIT; iteration++) {
+      // A model may keep appending fake results after each streamed turn.
+      content = stripFabricatedToolOutput(content);
       // --- repetition guard: identical consecutive turn = stuck model ---
       const turnSig = content.replace(/\s+/g, " ").trim().toLowerCase();
       if (turnSig === lastTurnSig) {
@@ -744,6 +776,7 @@ export default function Chat() {
             model: selectedModel,
             messages: [...toolHistory, { role: "user", content: "STOP: you have repeated the same response without progress. Give your final answer NOW based on what you already have. Do not emit any tool tags." }],
             temperature: 0.3,
+            agent: selectedAgentId,
             signal: controller.signal,
           }),
         );
@@ -763,24 +796,58 @@ export default function Chat() {
             model: selectedModel,
             messages: toolHistory,
             temperature: 0.4,
+            agent: selectedAgentId,
             signal: controller.signal,
           }),
         );
         continue;
       }
 
+      // One parser for every action: whole-line tags, fences and inline code
+      // ignored, think markup stripped, disallowed tools refused.
+      const parsed = parse(content);
+
       // Delegation is a task-panel feature; Chat declines it cleanly.
-      if (content.includes("[DELEGATE:") && !TOOL_RE.test(content)) {
-        const cleaned = content.replace(DELEGATE_RE, "").trim();
+      if (parsed.type === "delegate") {
+        const cleaned = stripToolTags(content);
         content = `${cleaned}\n\nDelegation runs from the Zazu task panel. Pick a specialist there, or select them in the "Chat as" menu to handle it here directly.`;
         break;
       }
 
-      const toolMatch = content.match(TOOL_RE);
-      if (!toolMatch) break;
+      // Malformed or disallowed tags are reported back to the model instead of
+      // being guessed at; three in a row means the model cannot comply.
+      if (parsed.type === "error") {
+        errorStreak++;
+        toolHistory.push({ role: "assistant", content });
+        toolHistory.push({
+          role: "user",
+          content: `TOOL ERROR: ${parsed.message}\n\nPut one valid tag on its own line and end your turn, or give your final answer without tool tags.`,
+        });
+        if (errorStreak >= 3) {
+          content = `${stripToolTags(content)}\n\n_(I could not form a valid tool call after three attempts. Please narrow the request or use the task panel.)_`;
+          break;
+        }
+        content = await typeWriter(
+          (stepContent) => {
+            onStreamed?.(stepContent);
+            updateMessage(assistantMessage.id, { content: stripToolTags(stepContent), thinking: workingLog(), streaming: true });
+          },
+          streamChat({ model: selectedModel, messages: toolHistory, temperature: 0.3, fallbackChain, agent: selectedAgentId, signal: controller.signal })
+        );
+        continue;
+      }
+      errorStreak = 0;
+      if (parsed.type !== "tool") break; // plain text: final answer
 
-      const writeMatch = content.match(WRITE_RE);
-      const [, tool, arg] = toolMatch;
+      const { name: tool, arg, body, needConfirm } = parsed;
+      if (needConfirm) {
+        const description = describeChatTool(tool, arg);
+        const approved = await requestConfirmation(description);
+        if (!approved) {
+          content = `${stripToolTags(content)}\n\n_(Cancelled: ${description} was not authorized.)_`;
+          break;
+        }
+      }
       if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
         toolHistory.push({ role: "assistant", content });
         toolHistory.push({
@@ -792,9 +859,9 @@ export default function Chat() {
             onStreamed?.(stepContent);
             updateMessage(assistantMessage.id, { content: stripToolTags(stepContent), thinking: workingLog(), streaming: true });
           },
-          streamChat({ model: selectedModel, messages: toolHistory, temperature: 0.3, signal: controller.signal })
+          streamChat({ model: selectedModel, messages: toolHistory, temperature: 0.3, fallbackChain, agent: selectedAgentId, signal: controller.signal })
         );
-        if (TOOL_RE.test(content)) {
+        if (parse(content).type === "tool") {
           content = `${stripToolTags(content)}\n\n_(Only one image is generated per request. Ask for another image explicitly if you want more.)_`;
           break;
         }
@@ -811,7 +878,7 @@ export default function Chat() {
         streaming: true,
       });
 
-      const result = await runChatTool(tool, arg, writeMatch?.[2] || "");
+      const result = await runChatTool(tool, arg, body || "");
       if (tool === "IMAGE" && !result.startsWith("TOOL ERROR:")) imagesGenerated++;
       const repeatWarn = toolSig === lastToolSig
         ? "\n\nNOTE: this is the exact same tool call as last turn. If it failed before, repeating it will not change the result — try a different approach, or give your final answer without tool tags now."
@@ -830,6 +897,9 @@ export default function Chat() {
         model: selectedModel,
         messages: toolHistory,
         temperature: 0.4,
+        maxTokens: AGENT_MAX_TOKENS,
+        fallbackChain,
+        agent: selectedAgentId,
         signal: controller.signal,
       });
       content = await typeWriter(
@@ -845,8 +915,9 @@ export default function Chat() {
       );
     }
 
-    if (TOOL_RE.test(content)) {
-      // Step budget reached while the agent still wanted tools: say so.
+    const finalType = parse(content).type;
+    if (finalType === "tool" || finalType === "delegate" || finalType === "error") {
+      // Step budget reached while the agent still wanted an action: say so.
       content = `${stripToolTags(content)}\n\n_(I reached the in-chat tool-step limit before finishing. Narrow the request or send a follow-up message to continue.)_`;
     }
     return { content, toolSteps, workingLog: workingLog() };
@@ -886,13 +957,19 @@ export default function Chat() {
     // stale right now (addMessage above hasn't re-rendered yet).
     const ragSource = typeof modelContent === "string" ? modelContent : (modelContent[0]?.text || displayText);
     const history = await buildHistory([{ role: "user", content: modelContent }], ragSource);
-
+    const fallbackChain = messagesHaveImages(history) ? "vision" : "default";
     // Stream the AI response
     try {
+      // Stop may have been pressed while the async history (skills/RAG) was
+      // building. Never start a provider request for a cancelled turn.
+      if (controller.signal.aborted) return;
       const generator = streamChat({
         model: selectedModel,
         messages: history,
         temperature: 0.6,
+        maxTokens: AGENT_MAX_TOKENS,
+        fallbackChain,
+        agent: selectedAgentId,
         signal: controller.signal,
       });
 
@@ -958,16 +1035,42 @@ export default function Chat() {
     }
   }
 
+  // Destructive tools (MOVE) pause the turn for explicit user approval.
+  function requestConfirmation(description) {
+    return new Promise((resolve) => {
+      toolConfirmRef.current = resolve;
+      setCurrentApproval({ description, isToolConfirm: true });
+      setStatus("waiting");
+      setIsStreaming(false);
+    });
+  }
+
   // ---------- Approval handling ----------
   function handleApprove() {
     if (!currentApproval) return;
     setCurrentApproval(null);
+    if (toolConfirmRef.current) {
+      const resolve = toolConfirmRef.current;
+      toolConfirmRef.current = null;
+      setIsStreaming(true);
+      setStatus("working");
+      resolve(true);
+      return;
+    }
     void continueAfterDecision(true);
   }
 
   function handleReject() {
     if (!currentApproval) return;
     setCurrentApproval(null);
+    if (toolConfirmRef.current) {
+      const resolve = toolConfirmRef.current;
+      toolConfirmRef.current = null;
+      setIsStreaming(true);
+      setStatus("working");
+      resolve(false);
+      return;
+    }
     void continueAfterDecision(false);
   }
 
@@ -983,10 +1086,13 @@ export default function Chat() {
     setAgentBusy(selectedAgentId, true, "chat");
     try {
       const history = await buildHistory();
+      const chainMessages = [...history, { role: "user", content: decision }];
       const generator = streamChat({
         model: selectedModel,
-        messages: [...history, { role: "user", content: decision }],
+        messages: chainMessages,
         temperature: 0.6,
+        fallbackChain: messagesHaveImages(chainMessages) ? "vision" : "default",
+        agent: selectedAgentId,
         signal: controller.signal,
       });
       const rendered = await typeWriter(

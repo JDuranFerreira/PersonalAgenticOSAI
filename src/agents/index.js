@@ -46,6 +46,7 @@ export function renderSystem(agent, opts = {}) {
   if (opts.now) over.now = opts.now;
   if (opts.root) over.root = opts.root;
   if (opts.tz) over.tz = opts.tz;
+  if (opts.task) over.task = opts.task;
   const ctx = makeContext(over);
   const tools = effectiveTools(agent, mode);
   const blocks = [
@@ -56,6 +57,9 @@ export function renderSystem(agent, opts = {}) {
     mode === "delegated" ? DELEGATED_MODE : "",
     mode === "delegated" ? RETURN_CONTRACT : "",
     agent.system({ ...ctx, specialists: listSpecialists(), mode }),
+    // Task-specific guidance (e.g. Coder's Unity vs non-Unity branches) is
+    // injected here so it still applies when a saved persona overrides system.
+    typeof agent.taskPrompt === "function" ? agent.taskPrompt(ctx) : "",
   ];
   return blocks.filter(Boolean).join("\n\n");
 }

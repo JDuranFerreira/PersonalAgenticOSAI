@@ -1,5 +1,5 @@
 {
-  "lastSync": "2026-11-18T08:25:20.773Z",
+  "lastSync": "2026-11-22T15:36:00.290Z",
   "providers": {
     "openrouter": [
       {
@@ -13,12 +13,6 @@
         "label": "ERNIE-5.5-Flash-Preview (free)",
         "context": 1024000,
         "vision": false
-      },
-      {
-        "id": "thinkingmachines/inkling-2-small:free",
-        "label": "Inkling 2 Small (free)",
-        "context": 1048576,
-        "vision": true
       },
       {
         "id": "liquid/lfm-3-1.7b:free",
@@ -45,21 +39,9 @@
         "vision": true
       },
       {
-        "id": "dots-studio/dots-3-note-preview:free",
-        "label": "Dots3-Note Preview (free)",
-        "context": 512000,
-        "vision": true
-      },
-      {
         "id": "nvidia/nemotron-3.5-lightning:free",
         "label": "Nemotron 3.5 Lightning (free)",
         "context": 1000000,
-        "vision": false
-      },
-      {
-        "id": "cohere/north-mini-code:free",
-        "label": "North Mini Code (free)",
-        "context": 256000,
         "vision": false
       },
       {
@@ -119,12 +101,6 @@
         "vision": false
       },
       {
-        "id": "inkling-2-small-free",
-        "label": "Inkling 2 Small Free",
-        "context": 1048576,
-        "vision": true
-      },
-      {
         "id": "beam-free",
         "label": "Beam Free",
         "context": 1048576,
@@ -143,6 +119,12 @@
         "vision": true
       },
       {
+        "id": "jev-1.13-free",
+        "label": "Jev 1.13 Free",
+        "context": 64000,
+        "vision": true
+      },
+      {
         "id": "nemotron-3.5-lightning-free",
         "label": "Nemotron 3.5 Lightning Free",
         "context": 262144,
@@ -153,6 +135,12 @@
         "label": "Hy4 flash Free",
         "context": 1048576,
         "vision": true
+      },
+      {
+        "id": "tidepool-alpha-free",
+        "label": "Tidepool Alpha Free",
+        "context": 1048576,
+        "vision": false
       }
     ],
     "hermes": [
@@ -172,6 +160,12 @@
         "id": "stepfun/step-3.7-flash:free",
         "label": "Step 3.7 Flash",
         "context": 262144,
+        "vision": true
+      },
+      {
+        "id": "qwen/qwen4-max:free",
+        "label": "Qwen4 Max",
+        "context": 1000000,
         "vision": true
       },
       {

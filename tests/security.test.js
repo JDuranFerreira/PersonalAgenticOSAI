@@ -1,7 +1,7 @@
 import path from "node:path";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { auditGitHubSafety, isOriginAllowed, isPathWithinRoots, LOCAL_HOST } from "../server/security.js";
+import { auditGitHubSafety, isOriginAllowed, isImageRawPath, isPathWithinRoots, isPublicIp, isBashCommandBlocked, LOCAL_HOST } from "../server/security.js";
 
 describe("local server security", () => {
   it("allows only the local UI origins and binds to loopback", () => {
@@ -9,7 +9,44 @@ describe("local server security", () => {
     expect(isOriginAllowed("http://localhost:5174")).toBe(true);
     expect(isOriginAllowed("http://127.0.0.1:5174")).toBe(true);
     expect(isOriginAllowed("https://attacker.example")).toBe(false);
-    expect(isOriginAllowed(undefined)).toBe(true);
+    expect(isOriginAllowed(undefined)).toBe(false); // no-Origin requests are not the local UI
+    expect(isOriginAllowed("")).toBe(false);
+  });
+
+  it("allows no-Origin access only to Vault/Images image files", () => {
+    expect(isImageRawPath("Vault/Images/artist-1.png")).toBe(true);
+    expect(isImageRawPath("vault\\images\\a.webp")).toBe(true);
+    expect(isImageRawPath("Vault/Images/../Notes/secret.md")).toBe(false);
+    expect(isImageRawPath("Vault/Notes/a.png")).toBe(false);
+    expect(isImageRawPath("Vault/Images/a.txt")).toBe(false);
+    expect(isImageRawPath("C:/AgenticOS/config/.env")).toBe(false);
+  });
+
+  it("rejects loopback, private and IPv4-mapped IPv6 addresses", () => {
+    for (const ip of ["127.0.0.1", "10.0.0.1", "192.168.1.1", "172.16.0.1", "0.0.0.0",
+      "169.254.1.1", "::1", "::", "fc00::1", "fe80::1", "2001:db8::1",
+      "::ffff:127.0.0.1", "::ffff:10.0.0.1"]) {
+      expect(isPublicIp(ip), ip).toBe(false);
+    }
+    for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"]) {
+      expect(isPublicIp(ip), ip).toBe(true);
+    }
+  });
+
+  it("blocks shell bypasses in BASH commands", () => {
+    for (const cmd of ["del file.txt", "  del file.txt", "cmd /c del file.txt",
+      "echo hi>file.txt", "echo x|python -c y", "node -e \"bad()\"", "rm -rf x",
+      "a && b", "a ; b", "$(del x)", "powershell -Command del x"]) {
+      expect(isBashCommandBlocked(cmd), cmd).toBe(true);
+    }
+  });
+
+  it("allows the simple commands the BASH tool documents", () => {
+    for (const cmd of ["dir", "dir /s /b \"C:\\AIAssistant\"", "type \"Vault\\Notes\\a.md\"",
+      "findstr /i todo file.txt", "where node", "set", "unity status --format json",
+      "node --version"]) {
+      expect(isBashCommandBlocked(cmd), cmd).toBe(false);
+    }
   });
 
   it("rejects symlink paths that resolve outside an allowed root", () => {

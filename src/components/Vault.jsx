@@ -410,7 +410,8 @@ export default function Vault() {
 
   const download = () => {
     if (openFile?.content == null) return;
-    const url = URL.createObjectURL(new Blob([openFile.content], { type: "text/plain" }));
+    const mime = openFile.kind === "html" ? "text/html" : "text/plain";
+    const url = URL.createObjectURL(new Blob([openFile.content], { type: mime }));
     const a = document.createElement("a");
     a.href = url;
     a.download = openFile.name;
@@ -420,7 +421,7 @@ export default function Vault() {
 
   // Only complete, plain-text notes are editable. A truncated read holds just
   // the first 60 KB, so saving it back would silently destroy the rest.
-  const canEdit = openFile?.kind === "note" && openFile.content != null && !openFile.truncated;
+  const canEdit = ["note", "html"].includes(openFile?.kind) && openFile.content != null && !openFile.truncated;
 
   const startEdit = () => {
     if (!canEdit) return;
@@ -832,7 +833,12 @@ export default function Vault() {
                 ) : (
                   <>
                     {canEdit && (
-                      <button className="vault-icon-btn" onClick={startEdit} title="Edit Markdown">
+                      <button
+                        className="vault-icon-btn"
+                        onClick={startEdit}
+                        aria-label={openFile.kind === "html" ? "Edit HTML" : "Edit Markdown"}
+                        title={openFile.kind === "html" ? "Edit HTML" : "Edit Markdown"}
+                      >
                         <Pencil size={14} />
                       </button>
                     )}
@@ -862,7 +868,7 @@ export default function Vault() {
               {openFile.size != null && <span>{fmtSize(openFile.size)}</span>}
               {openFile.modified ? <span><Clock size={11} /> {timeAgo(openFile.modified)}</span> : null}
               {openFile.truncated && <span className="warn">Showing first 60 KB</span>}
-              {editing && <span className="warn">Editing Markdown · Ctrl+S to save</span>}
+              {editing && <span className="warn">Editing {openFile.kind === "html" ? "HTML" : "Markdown"} · Ctrl+S to save</span>}
               {editError && <span className="error">{editError}</span>}
             </div>
             <div className="vault-reader-body">{renderReaderBody()}</div>

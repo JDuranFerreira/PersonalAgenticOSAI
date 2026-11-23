@@ -2,11 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { parseTurn, splitReport, parseReturn, stripMarkup } from "../src/protocol/parse.js";
+import { parseTurn, splitReport, parseReturn, stripMarkup, visibleText, stripFabricatedToolOutput } from "../src/protocol/parse.js";
 import { authorize, checkWritePath } from "../src/protocol/guard.js";
 import { defineAgent, effectiveTools } from "../src/agents/schema.js";
 import { makeContext } from "../src/agents/prompts/shared.js";
 import { AGENTS, renderSystem, parseAgentTurn, getAgent, listSpecialists } from "../src/agents/index.js";
+import { specialistOutcome } from "../src/protocol/outcome.js";
 
 const zazu = AGENTS.zazu, coder = AGENTS.coder, scout = AGENTS.scout, artist = AGENTS.artist;
 const D = ["coder", "scout", "scriber"];
@@ -68,6 +69,14 @@ test("WRITE tags inside the body are not counted as extra tools", () => {
   assert.equal(r.dropped.tools, 0);
 });
 
+test("WRITE body may start on the tag line", () => {
+  const r = parseTurn("[[WRITE: Vault/Reports/a.html]]<!DOCTYPE html>\n<h1>Hi</h1>\n[[/WRITE]]", AGENTS.coder);
+  assert.equal(r.type, "tool");
+  assert.equal(r.name, "WRITE");
+  assert.equal(r.arg, "Vault/Reports/a.html");
+  assert.equal(r.body, "<!DOCTYPE html>\n<h1>Hi</h1>");
+});
+
 test("fence wrapped around the whole file is unwrapped", () => {
   const r = parseTurn("[[WRITE: Projects/a/x.js]]\n```js\nconst a = 1;\n```\n[[/WRITE]]", coder);
   assert.equal(r.body, "const a = 1;");
@@ -78,6 +87,31 @@ test("think markup is stripped before parsing", () => {
   assert.equal(stripMarkup("<think>[[READ: x]]</think>hi"), "hi");
   assert.equal(parseTurn("<think>[[BASH: del *]]</think>\n[[LIST: a]]", zazu).name, "LIST");
   assert.equal(stripMarkup("<think>reasoning</think>answer"), "answer");
+});
+
+test("fabricated tool scaffolding and results never reach parsing or display", () => {
+  const raw = [
+    "[[IMAGE: a red cube]]",
+    "<tool_call>",
+    "<tool_call>",
+    '<<<TOOL_RESULT: {"ok":true,"path":"Vault/Images/fake.png","model":"cloudflare-workers-ai"}>>>',
+    "<tool_call>",
+    "TOOL RESULT (IMAGE: a red cube): fake success at Vault/Images/fake.png",
+  ].join("\n");
+  assert.equal(stripMarkup(raw), "[[IMAGE: a red cube]]");
+  assert.equal(visibleText(raw), "");
+  const r = parseTurn(raw, artist);
+  assert.equal(r.type, "tool");
+  assert.equal(r.name, "IMAGE");
+  assert.equal(r.arg, "a red cube");
+});
+
+test("fabricated output is removed without touching real tool tags", () => {
+  const raw = 'Draft:\n<tool_call>{"name":"WRITE"}</tool_call>\n[[READ: Vault/Notes/real.md]]\n<<<TOOL_RESULT: {"ok":false}>>>';
+  const cleaned = stripFabricatedToolOutput(raw);
+  assert.match(cleaned, /\[\[READ: Vault\/Notes\/real\.md\]\]/);
+  assert.doesNotMatch(cleaned, /tool_call|TOOL_RESULT|fake/);
+  assert.equal(parseTurn(raw, zazu).name, "READ");
 });
 
 test("delegation: several in one turn, validated, shared regex has no state", () => {
@@ -167,6 +201,32 @@ test("prompts: no stale date, backslashes survive, roster generated, tools match
 
 test("parseAgentTurn wires delegates from the registry", () => {
   assert.equal(parseAgentTurn("[DELEGATE: Reviewer — review Projects/A/Foo.cs]", zazu).delegations[0].agent, "reviewer");
+});
+
+test("specialist outcome: a confirmed write at the step cap is still success", () => {
+  const steps = [{ label: "Saved", output: "Saved 120 bytes to Vault/Notes/a.md" }];
+  assert.equal(specialistOutcome({ finalText: "", steps, reachedStepLimit: true }).ok, true);
+  assert.equal(specialistOutcome({ finalText: "STATUS: done\nSUMMARY: ok", steps: [], reachedStepLimit: false }).ok, true);
+});
+
+test("specialist outcome: no confirmed work, blocked, and needs_input", () => {
+  const failed = [{ label: "Saved", output: "TOOL ERROR: path rejected" }];
+  assert.equal(specialistOutcome({ finalText: "", steps: failed, reachedStepLimit: true }).ok, false);
+  assert.equal(specialistOutcome({ finalText: "STATUS: blocked\nSUMMARY: no access", steps: [], reachedStepLimit: false }).ok, false);
+  const needs = specialistOutcome({ finalText: "STATUS: needs_input\nSUMMARY: drafting\nQUESTION: Save to Vault/Notes?", steps: [], reachedStepLimit: true });
+  assert.equal(needs.ok, true);
+  assert.equal(needs.question, "Save to Vault/Notes?");
+});
+
+test("Coder prompt is task-aware and survives a saved persona", () => {
+  const web = renderSystem(AGENTS.coder, { task: "Build a styled HTML page from the GDD, save to Vault/Reports/a.html" });
+  assert.match(web, /NON-UNITY TASK/);
+  assert.doesNotMatch(web, /UNITY WORKFLOW/);
+  const unity = renderSystem(AGENTS.coder, { task: "Fix a C# script and the scene in the Unity project" });
+  assert.match(unity, /UNITY WORKFLOW/);
+  assert.doesNotMatch(unity, /NON-UNITY TASK/);
+  const saved = { ...AGENTS.coder, system: () => "You are my custom Coder." };
+  assert.match(renderSystem(saved, { task: "Write an HTML report" }), /NON-UNITY TASK/);
 });
 
 test("timezone offset follows the date (DST)", () => {

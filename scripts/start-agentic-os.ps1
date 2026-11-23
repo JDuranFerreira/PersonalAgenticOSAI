@@ -17,7 +17,7 @@ New-Item -ItemType Directory -Path $LogRoot -Force | Out-Null
 
 function Test-Endpoint([string]$Uri) {
   try {
-    $null = Invoke-WebRequest -Uri $Uri -TimeoutSec 2 -UseBasicParsing
+    $null = Invoke-WebRequest -Uri $Uri -TimeoutSec 2 -UseBasicParsing -Headers @{ Origin = "http://localhost:5174" }
     return $true
   } catch {
     return $false

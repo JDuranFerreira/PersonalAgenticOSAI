@@ -9,12 +9,15 @@ import fsp from "fs/promises";
 import dns from "node:dns/promises";
 import net from "node:net";
 import { randomUUID } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
 import { execFile, exec } from "node:child_process";
 import { promisify } from "node:util";
 import path from "path";
 import express from "express";
 import cors from "cors";
-import { auditGitHubSafety, isOriginAllowed, isPathWithinRoots, LOCAL_HOST } from "./security.js";
+import { auditGitHubSafety, isOriginAllowed, isImageRawPath, isPathWithinRoots, isPublicIp, isBashCommandBlocked, LOCAL_HOST } from "./security.js";
+import { messagesHaveImages } from "../src/utils/messageContent.js";
 import * as rag from "./rag.js";
 
 // Filesystem roots the agents may navigate (read-only except /api/learn)
@@ -134,56 +137,48 @@ const MODELS = {
 // These are used by the server-side fallback mechanism
 // ---------------------------------------------------------------------------
 const FALLBACK_CHAINS = {
-  // Default chain for Zazu (orchestrator) - tries cloud first, then local
   // NOTE: openrouter/baidu/ernie-5.5-flash-preview:free is deliberately NOT in
   // these chains — it ignores the OS's [[TOOL: ...]] tag protocol and emits its
   // native <ernie:tool_call> XML, which breaks every agent tool loop.
+  // hermes/meituan/longcat-2.5:free is excluded for the same reason: it emits
+  // <longcat_tool_call> XML instead of [[TOOL: ...]] tags.
+  // Models that now return 404 ("no provider serves this model") or permanent
+  // "Model is unavailable" were removed. Rate-limited models stay but the
+  // proxy cools them down automatically. Local Ollama is promoted: it cannot
+  // be rate-limited and qwen3:8b emits tool tags reliably.
   default: [
-    // OpenRouter free models (cloud)
+    "ollama/qwen3:8b",
+    "hermes/upstage/solar-mini4:free",
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "openrouter/nvidia/nemotron-3.5-lightning:free",
-    "openrouter/thinkingmachines/inkling-2-small:free",
-    "openrouter/cohere/north-mini-code:free",
-    "openrouter/liquid/lfm-2.5-2.6b:free",
-    // OpenCode free models (cloud) - only if OPENCODE_API_KEY is set
     "opencode/glm-5.3-flash-free",
     "opencode/deepseek-v4.1-flash-free",
-    "opencode/minimax-m3.1-flash-free",
-    "opencode/mimo-v2.6-flash-free",
-    "opencode/nemotron-3.5-lightning-free",
-    // Hermes (Nous Portal) free models - only if NOUS_API_KEY is set
     "hermes/stepfun/step-3.7-flash:free",
-    "hermes/upstage/solar-mini4:free",
-    "hermes/meituan/longcat-2.5:free",
-    // Local Ollama models (last resort - never rate limited)
-    "ollama/qwen3:8b",
-    "ollama/qwen3.5:4b",
     "ollama/digitsflow/bonsai-8b:latest",
-    "ollama/qwen3:0.6b",
   ],
   // Chain for coding tasks
   coder: [
-    "openrouter/cohere/north-mini-code:free",
+    "ollama/qwen3:8b",
+    "hermes/upstage/solar-mini4:free",
     "openrouter/google/gemma-4-26b-a4b-it:free",
     "opencode/glm-5.3-flash-free",
     "opencode/deepseek-v4.1-flash-free",
     "hermes/stepfun/step-3.7-flash:free",
-    "ollama/qwen3:8b",
     "ollama/digitsflow/bonsai-8b:latest",
   ],
   // Chain for research tasks (long context preferred)
   researcher: [
-    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-    "openrouter/thinkingmachines/inkling-2-small:free",
-    "opencode/nemotron-3.5-super-vl-free",
-    "hermes/meituan/longcat-2.5:free",
     "ollama/qwen3:8b",
+    "hermes/upstage/solar-mini4:free",
+    "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+    "ollama/digitsflow/bonsai-8b:latest",
   ],
-  // Chain for vision tasks
+  // Chain for vision tasks. Never add a text-only Ollama model here: Ollama
+  // rejects image input for models without a vision adapter (mmproj) with a
+  // 500 error, which used to be reported as a total fallback-chain failure.
   vision: [
     "openrouter/nvidia/nemotron-3.5-super-vl:free",
     "openrouter/google/gemma-4-31b-it:free",
-    "openrouter/thinkingmachines/inkling-2-small:free",
     "openrouter/dots-studio/dots-3-note-preview:free",
     "opencode/nemotron-3.5-super-vl-free",
   ],
@@ -195,6 +190,27 @@ const FALLBACK_CHAINS = {
     "ollama/qwen3:0.6b",
   ],
 };
+
+// ---------------------------------------------------------------------------
+// Vision routing: only these models may receive image parts. Cloud models are
+// flagged in the catalog; the curated vision chain also covers opencode's VL
+// model, which has no `vision` flag in the lock file. A local Ollama model is
+// accepted only if its name advertises a vision adapter — plain qwen3/bonsai
+// must never be sent images (they return 500 "image input is not supported").
+// ---------------------------------------------------------------------------
+const VISION_MODEL_IDS = new Set([
+  ...Object.entries(MODELS).flatMap(([provider, list]) =>
+    list.filter((m) => m.vision).map((m) => `${provider}/${m.id}`)
+  ),
+  ...FALLBACK_CHAINS.vision,
+]);
+const OLLAMA_VISION_NAME = /llava|bakllava|moondream|gemma3|vision|(^|[:/_-])vl([:/_-]|$)|qwen[0-9.]*vl/i;
+
+function isVisionModelId(modelId) {
+  if (VISION_MODEL_IDS.has(modelId)) return true;
+  if (!modelId?.startsWith("ollama/")) return false;
+  return OLLAMA_VISION_NAME.test(modelId.slice("ollama/".length));
+}
 
 // ---------------------------------------------------------------------------
 // Free-model sync: fetch live model lists from each cloud provider, keep only
@@ -365,8 +381,10 @@ function noteAgentError(agent) {
 }
 
 // Helper: get fallback chain by name, with optional custom chain override
-function getFallbackChain(chainName, customChain = null) {  if (customChain && Array.isArray(customChain) && customChain.length > 0) {
-    return customChain;
+function getFallbackChain(chainName, customChain = null) {
+  if (customChain && Array.isArray(customChain) && customChain.length > 0) {
+    if (customChain.every((id) => typeof id === "string" && id.trim() && id.length <= 200))
+      return customChain;
   }
   return FALLBACK_CHAINS[chainName] || FALLBACK_CHAINS.default;
 }
@@ -452,8 +470,18 @@ function isRateLimitError(message) {
 // Express app
 const app = express();
 app.use(cors({ origin: (origin, callback) => callback(null, isOriginAllowed(origin)) }));
+// Browser callers must present an allowed Origin. The server's own routine
+// runner uses a per-process token instead (its fetches have no Origin).
+const INTERNAL_TOKEN = randomUUID();
 app.use((req, res, next) => {
-  if (!isOriginAllowed(req.get("origin"))) return res.status(403).json({ error: "Origin not allowed" });
+  if (req.get("x-agentic-internal") === INTERNAL_TOKEN) return next();
+  const origin = req.get("origin");
+  if (!origin) {
+    // Image subresources have no Origin; allow only Vault/Images image files.
+    if (req.path === "/api/fs/raw" && isImageRawPath(req.query.path)) return next();
+    return res.status(403).json({ error: "Origin not allowed" });
+  }
+  if (!isOriginAllowed(origin)) return res.status(403).json({ error: "Origin not allowed" });
   next();
 });
 app.use(express.json({ limit: "16mb" }));
@@ -664,8 +692,22 @@ app.post("/api/chat", async (req, res) => {
   
   // Filter to only available providers
   chain = filterAvailableModels(chain);
-  
+
+  // Image-bearing turns must never reach text-only models. Ollama answers
+  // image input for a text model with 500 "image input is not supported …
+  // provide the mmproj", which previously surfaced as "All models in fallback
+  // chain failed". Route those turns through the curated vision chain instead.
+  const hasImages = messagesHaveImages(messages);
+  if (hasImages) {
+    const primaryVision = model && isVisionModelId(model) ? [model] : [];
+    const localVision = localModel && isVisionModelId(localModel) ? [localModel] : [];
+    chain = filterAvailableModels([...new Set([...primaryVision, ...FALLBACK_CHAINS.vision, ...localVision])]);
+  }
+
   if (chain.length === 0) {
+    if (hasImages) {
+      return res.status(400).json({ error: "Attached images need a vision-capable model, but none is available. Configure OPENROUTER_API_KEY, OPENCODE_API_KEY or NOUS_API_KEY, or select a vision model." });
+    }
     return res.status(503).json({ error: "No available models (check API keys)" });
   }
 
@@ -1016,6 +1058,16 @@ function isAllowedPath(full) {
   return isPathWithinRoots(full, [AIACCESS_ROOT, PROJECT_ROOT, REFERENCE_ROOT]);
 }
 
+// Credentials live under C:\AgenticOS\config and must never be reachable
+// through the agent filesystem tools (READ/LIST/SEARCH/raw). The proxy itself
+// reads ENV_FILE directly; clients have no reason to browse that directory.
+const SECRET_ROOT = path.join(REFERENCE_ROOT, "config");
+function isSecretPath(full) {
+  const f = path.resolve(full).toLowerCase();
+  const s = path.resolve(SECRET_ROOT).toLowerCase();
+  return f === s || f.startsWith(s + path.sep.toLowerCase());
+}
+
 // Resolve a user/agent-supplied path safely. Relative paths try AIAccess
 // first, then the AIAssistant project root.
 function resolveSafe(rel) {
@@ -1024,14 +1076,14 @@ function resolveSafe(rel) {
   if (!clean) return null;
   if (path.isAbsolute(clean)) {
     const full = path.normalize(clean);
-    return isAllowedPath(full) ? full : null;
+    return isAllowedPath(full) && !isSecretPath(full) ? full : null;
   }
   for (const base of [AIACCESS_ROOT, PROJECT_ROOT]) {
     const full = path.resolve(base, clean);
-    if (isAllowedPath(full) && fs.existsSync(full)) return full;
+    if (isAllowedPath(full) && !isSecretPath(full) && fs.existsSync(full)) return full;
   }
   const fallback = path.resolve(AIACCESS_ROOT, clean);
-  return isAllowedPath(fallback) ? fallback : null;
+  return isAllowedPath(fallback) && !isSecretPath(fallback) ? fallback : null;
 }
 
 app.get("/api/fs/list", async (req, res) => {
@@ -1174,11 +1226,24 @@ function canAgentWrite(agent, file) {
   const vaultCollection = path.relative(vaultRoot, file).split(path.sep)[0]?.toLowerCase();
   const blocked = file.toLowerCase().split(path.sep).some((part) => ["node_modules", ".git", "dist"].includes(part));
   if (blocked) return false;
-  if (agent === "coder") return pathInside(file, codeRoot) || pathInside(file, projectsRoot) || (pathInside(file, vaultRoot) && vaultCollection === "notes");
+  if (agent === "coder") return pathInside(file, codeRoot) || pathInside(file, projectsRoot) || (pathInside(file, vaultRoot) && ["notes", "reports"].includes(vaultCollection));
   if (agent === "scriber") return pathInside(file, vaultRoot) && ["notes", "reports", "logs", "learning", "search"].includes(vaultCollection);
   if (agent === "scout") return pathInside(file, vaultRoot) && ["learning", "reports", "search"].includes(vaultCollection);
   if (agent === "tutor") return pathInside(file, vaultRoot) && vaultCollection === "learning";
   return false;
+}
+
+// Symlinks must not widen a specialist's scope: canonicalize the target before
+// comparing roots. isPathWithinRoots resolves existing links (and the parent
+// of a not-yet-created file), so a link inside Vault/Notes cannot redirect a
+// write into another collection or into the AgenticOS source tree.
+function resolvedWithinAgentRoots(agent, file, forMove = false) {
+  const a = String(agent || "").toLowerCase();
+  const roots = [];
+  if (forMove && a === "zazu") roots.push(AIACCESS_ROOT, PROJECT_ROOT);
+  else if (a === "coder") roots.push(path.join(PROJECT_ROOT, "AgenticOS"), path.join(AIACCESS_ROOT, "Projects"), path.join(AIACCESS_ROOT, "Vault"));
+  else if (a === "scriber" || a === "scout" || a === "tutor") roots.push(path.join(AIACCESS_ROOT, "Vault"));
+  return roots.length > 0 && isPathWithinRoots(file, roots);
 }
 
 app.post("/api/fs/write", async (req, res) => {
@@ -1186,7 +1251,8 @@ app.post("/api/fs/write", async (req, res) => {
   if (typeof content !== "string") return res.status(400).json({ error: "content must be text" });
   if (Buffer.byteLength(content, "utf8") > WRITE_LIMIT) return res.status(413).json({ error: "Write limit is 1 MB per file" });
   const target = resolveWriteTarget(requested);
-  if (!target || !isAllowedPath(target) || !canAgentWrite(String(agent || "").toLowerCase(), target)) {
+  if (!target || !isAllowedPath(target) || !canAgentWrite(String(agent || "").toLowerCase(), target) ||
+      !resolvedWithinAgentRoots(agent, target)) {
     return res.status(403).json({ error: `Agent ${agent || "unknown"} cannot write to that path` });
   }
   try {
@@ -1209,7 +1275,7 @@ app.post("/api/fs/move", async (req, res) => {
   if (!source || !destination) {
     return res.status(400).json({ error: "source and destination must be relative paths under Vault/, Projects/, Skills/, or AgenticOS/" });
   }
-  if (!isAllowedPath(source) || !isAllowedPath(destination)) {
+  if (!isAllowedPath(source) || !isAllowedPath(destination) || isSecretPath(source) || isSecretPath(destination)) {
     return res.status(403).json({ error: "Path outside allowed roots" });
   }
   const canMove = (agentOrEmpty) => {
@@ -1229,7 +1295,7 @@ app.post("/api/fs/move", async (req, res) => {
     if (a === "zazu") return true; // Zazu may move anywhere within allowed roots
     return false;
   };
-  if (!canMove(agent)) {
+  if (!canMove(agent) || !resolvedWithinAgentRoots(agent, source, true) || !resolvedWithinAgentRoots(agent, destination, true)) {
     return res.status(403).json({ error: `Agent ${agent || "unknown"} cannot move to that path` });
   }
   try {
@@ -1255,33 +1321,6 @@ function bashTimeoutFor(command) {
   return BASH_LONG_TIMEOUT_RE.test(command) ? BASH_LONG_TIMEOUT_MS : BASH_TIMEOUT_MS;
 }
 const BASH_MAX_OUTPUT = 100 * 1024; // 100 KB
-const BASH_BLOCKED_PREFIXES = [
-  "rm ", "del ", "rmdir ", "rd ", "erase ", "deltree ", "format ", "mkfs ",
-  "fdisk ", "diskpart ", "dd ", "shred ", "wipe ", "shutdown ", "reboot ",
-  "poweroff ", "halt ", "init ", "kill ", "taskkill ", "pkill ", "killall ",
-  "sudo ", "runas ", "reg ", "regedit ", "dism ", "sfc ", "bcdedit ", "bootrec ",
-  "chkdsk ", "defrag ", "mount ", "umount ", "mkfs.", "mkswap ",
-];
-const BASH_BLOCKED_PIPES = [
-  "| bash", "| sh", "| powershell", "| pwsh", "| cmd", "| python", "| python3",
-  "| node", "| perl", "| ruby", "| php", "| lua", "| octave", "| Rscript",
-];
-const BASH_BLOCKED_REDIRECTS = [">", ">>", "2>", "2>>", "1>", "1>>"];
-
-function bashCommandBlocked(cmd) {
-  const lower = cmd.toLowerCase();
-  for (const prefix of BASH_BLOCKED_PREFIXES) {
-    if (lower.startsWith(prefix) || lower.startsWith(prefix.trimEnd())) return true;
-  }
-  for (const pat of BASH_BLOCKED_PIPES) {
-    if (lower.includes(pat)) return true;
-  }
-  for (const redir of BASH_BLOCKED_REDIRECTS) {
-    if (lower.includes(` ${redir} `) || lower.endsWith(` ${redir.trimEnd()}`) || lower.includes(`\t${redir}`)) return true;
-  }
-  return false;
-}
-
 function resolveCwd(input) {
   if (!input) return AIACCESS_ROOT;
   const clean = String(input).replace(/["'`]/g, "").trim();
@@ -1301,7 +1340,7 @@ app.post("/api/bash", async (req, res) => {
   if (typeof command !== "string" || !command.trim()) {
     return res.status(400).json({ error: "command must be a non-empty string" });
   }
-  if (bashCommandBlocked(command)) {
+  if (isBashCommandBlocked(command)) {
     return res.status(403).json({ error: "Command blocked: destructive commands, output redirection, and pipes to interpreters are not allowed." });
   }
   const workDir = resolveCwd(cwd);
@@ -1347,19 +1386,6 @@ app.post("/api/bash", async (req, res) => {
   }
 });
 
-function isPublicIp(address) {
-  if (net.isIP(address) === 4) {
-    const [a, b] = address.split(".").map(Number);
-    return !(a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224);
-  }
-  if (net.isIP(address) === 6) {
-    const ip = address.toLowerCase();
-    return ip === "::1" ? false : !(ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80:") || ip === "::");
-  }
-  return false;
-}
-
 async function validatePublicUrl(raw) {
   const url = new URL(raw);
   if (!["https:", "http:"].includes(url.protocol)) throw new Error("Only http(s) URLs are supported");
@@ -1368,7 +1394,7 @@ async function validatePublicUrl(raw) {
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) throw new Error("Local URLs are not allowed");
   const addresses = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
   if (!addresses.length || addresses.some((item) => !isPublicIp(item.address))) throw new Error("URL must resolve to a public address");
-  return url;
+  return { url, addresses };
 }
 
 function stripHtml(html) {
@@ -1561,16 +1587,54 @@ const WEB_FETCH_HEADERS = {
   "Accept-Language": "en,pl;q=0.9",
 };
 
+// Connect to the IP that was validated, using a fixed DNS lookup. This closes
+// the TOCTOU window between dns.lookup() and fetch() (DNS rebinding).
+function fetchPinned(url, addresses, headers, timeoutMs) {
+  const lib = url.protocol === "https:" ? https : http;
+  const host = url.hostname;
+  const ip = addresses[0].address;
+  const family = net.isIP(ip) === 6 ? 6 : 4;
+  return new Promise((resolve, reject) => {
+    const req = lib.request({
+      hostname: ip,
+      port: url.port ? Number(url.port) : (url.protocol === "https:" ? 443 : 80),
+      path: `${url.pathname || "/"}${url.search || ""}`,
+      method: "GET",
+      headers: { ...headers, Host: url.host },
+      servername: net.isIP(host) ? undefined : host,
+      lookup: (_hostname, _options, cb) => cb(null, ip, family),
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on("data", (chunk) => {
+        size += chunk.length;
+        if (size <= 2_000_000) chunks.push(chunk);
+      });
+      res.on("end", () => resolve({
+        status: res.statusCode || 0,
+        ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+        headers: { get: (name) => res.headers[String(name).toLowerCase()] },
+        text: async () => Buffer.concat(chunks).toString("utf8"),
+        body: { cancel: () => res.destroy() },
+      }));
+      res.on("error", reject);
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("Request timed out")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 async function fetchPublicUrl(raw) {
-  let url = await validatePublicUrl(raw);
+  let { url, addresses } = await validatePublicUrl(raw);
   let response;
   for (let hop = 0; hop <= 5; hop++) {
-    response = await fetch(url, { headers: WEB_FETCH_HEADERS, redirect: "manual", signal: AbortSignal.timeout(15000) });
+    response = await fetchPinned(url, addresses, WEB_FETCH_HEADERS, 15000);
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       if (!location) throw new Error(`Redirect (${response.status}) without a Location header`);
-      response.body?.cancel();
-      url = await validatePublicUrl(new URL(location, url).href);
+      response.body.cancel();
+      ({ url, addresses } = await validatePublicUrl(new URL(location, url).href));
       continue;
     }
     return { response, url };
@@ -2556,6 +2620,11 @@ import { ZAZU, FUTURE_AGENTS, TOOL_RE, WRITE_RE, DELEGATE_RE, DETAILS_RE, resolv
 const ROUTINES_FILE = path.join(AIACCESS_ROOT, "Routines", "routines.json");
 const ROUTINE_LOGS_DIR = path.join(AIACCESS_ROOT, "Vault", "Logs", "Routines");
 const SELF_BASE = `http://127.0.0.1:${PORT}`;
+// Authenticate this server's own loopback calls (routines) without an Origin.
+const selfFetch = (url, options = {}) => fetch(url, {
+  ...options,
+  headers: { ...(options.headers || {}), "X-Agentic-Internal": INTERNAL_TOKEN },
+});
 const ROUTINE_MAX_STEPS = 16;
 
 function loadRoutines() {
@@ -2620,7 +2689,7 @@ function describeSchedule(s) {
 
 // One model turn through this server's own /api/chat (SSE), text accumulated
 async function routineChat(messages, { model = null, fallbackChain = "default", agent = null } = {}, signal) {
-  const res = await fetch(`${SELF_BASE}/api/chat`, {
+  const res = await selfFetch(`${SELF_BASE}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...(model ? { model } : {}), messages, stream: true, fallbackChain, max_tokens: 1600, ...(agent ? { agent } : {}) }),
@@ -2654,12 +2723,12 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
   try {
     switch (tool.toUpperCase()) {
       case "LIST": {
-        const d = await (await fetch(`${SELF_BASE}/api/fs/list?path=${encodeURIComponent(a)}`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/fs/list?path=${encodeURIComponent(a)}`)).json();
         if (d.error) return `LIST ERROR: ${d.error}`;
         return d.entries.map((e) => `${e.type === "dir" ? "[dir] " : ""}${e.name}`).join("\n").slice(0, 3000) || "(empty)";
       }
       case "READ": {
-        const d = await (await fetch(`${SELF_BASE}/api/fs/read?path=${encodeURIComponent(a)}`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/fs/read?path=${encodeURIComponent(a)}`)).json();
         if (d.error) return `READ ERROR: ${d.error}`;
         return (d.content || "").slice(0, 8000) + (d.truncated ? "\n…(truncated)" : "");
       }
@@ -2667,7 +2736,7 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
         if (!writeBody || !writeBody.trim()) {
           return `WRITE ERROR: no file content received (refusing to overwrite with an empty file). Re-emit the complete block — [[WRITE: ${a}]] on its own line, the full file contents on the following lines, then [[/WRITE]] on its own line.`;
         }
-        const r = await fetch(`${SELF_BASE}/api/fs/write`, {
+        const r = await selfFetch(`${SELF_BASE}/api/fs/write`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: a, content: writeBody, agent }),
         });
@@ -2675,7 +2744,7 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
         return d.ok ? `Wrote ${d.path} (${d.bytes} bytes)` : `WRITE ERROR: ${d.error || r.status}`;
       }
       case "SYNC": {
-        const r = await fetch(`${SELF_BASE}/api/models/sync`, { method: "POST" });
+        const r = await selfFetch(`${SELF_BASE}/api/models/sync`, { method: "POST" });
         const d = await r.json();
         if (!d.ok) return `SYNC ERROR: ${d.error || r.status}`;
         return Object.entries(d.providers || {})
@@ -2683,18 +2752,18 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
           .join("\n");
       }
       case "LEARN": {
-        await fetch(`${SELF_BASE}/api/learn`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: a }) });
+        await selfFetch(`${SELF_BASE}/api/learn`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: a }) });
         return `Learned: ${a}`;
       }
       case "RECALL": {
-        const r = await fetch(`${SELF_BASE}/api/rag/query?q=${encodeURIComponent(a)}&k=5`);
+        const r = await selfFetch(`${SELF_BASE}/api/rag/query?q=${encodeURIComponent(a)}&k=5`);
         const d = await r.json();
         if (d.error) return `RECALL ERROR: ${d.error}`;
         if (!d.results || !d.results.length) return "RECALL: no matching Vault knowledge found.";
         return d.results.map((h) => `— Vault/${h.path} · ${h.heading}\n${h.text.slice(0, 900)}`).join("\n\n");
       }
       case "BASH": {
-        const r = await fetch(`${SELF_BASE}/api/bash`, {
+        const r = await selfFetch(`${SELF_BASE}/api/bash`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ command: a }),
         });
@@ -2706,21 +2775,21 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
         return parts.join("\n").slice(0, 8000);
       }
       case "SEARCH": {
-        const d = await (await fetch(`${SELF_BASE}/api/web/search?q=${encodeURIComponent(a)}`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/web/search?q=${encodeURIComponent(a)}`)).json();
         if (d.error) return `SEARCH ERROR: ${d.error}`;
         return JSON.stringify(d.results, null, 1).slice(0, 4000);
       }
       case "FETCH": {
-        const d = await (await fetch(`${SELF_BASE}/api/web/fetch?url=${encodeURIComponent(a)}`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/web/fetch?url=${encodeURIComponent(a)}`)).json();
         if (d.error) return `FETCH ERROR: ${d.error}`;
         return `${d.title || a}\n${(d.content || "").slice(0, 6000)}`;
       }
       case "CALENDAR": {
-        const d = await (await fetch(`${SELF_BASE}/api/calendar/events`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/calendar/events`)).json();
         return JSON.stringify(d.events, null, 1).slice(0, 3000);
       }
       case "PROJECTS": {
-        const d = await (await fetch(`${SELF_BASE}/api/projects`)).json();
+        const d = await (await selfFetch(`${SELF_BASE}/api/projects`)).json();
         return JSON.stringify(d.projects, null, 1).slice(0, 4000);
       }
       case "ASK":
@@ -2728,7 +2797,7 @@ async function runRoutineTool(tool, arg, writeBody = "", agent = "zazu") {
       case "NAVIGATE":
         return "AUTOMATED RUN: the UI cannot switch tabs. Continue.";
       case "ROUTINE": {
-        const r = await fetch(`${SELF_BASE}/api/routines/create-from-description`, {
+        const r = await selfFetch(`${SELF_BASE}/api/routines/create-from-description`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ description: a }),
         });

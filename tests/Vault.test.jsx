@@ -94,6 +94,29 @@ describe("Vault Markdown editor", () => {
     expect(container.querySelector("textarea.vault-editor")).toBeNull();
   });
 
+  it("edits an HTML file and saves it through the write API", async () => {
+    fsReadMock.mockResolvedValue({ content: "<h1>Old</h1>", size: 11, truncated: false });
+    const { container } = await renderAndOpen([{ name: "page.html", type: "file", size: 11 }]);
+    await waitFor(() => expect(container.querySelector(".vault-html-frame")).toBeTruthy());
+
+    const edit = await waitFor(() => {
+      const btn = container.querySelector('[title="Edit HTML"]');
+      expect(btn).toBeTruthy();
+      return btn;
+    });
+    fireEvent.click(edit);
+
+    const editor = container.querySelector("textarea.vault-editor");
+    expect(editor).toBeTruthy();
+    expect(editor.value).toBe("<h1>Old</h1>");
+    fireEvent.change(editor, { target: { value: "<h1>New</h1>" } });
+    fireEvent.click(container.querySelector('[title="Save (Ctrl+S)"]'));
+
+    await waitFor(() => expect(fsWriteMock).toHaveBeenCalledWith("Vault/page.html", "<h1>New</h1>", "scriber"));
+    await waitFor(() => expect(container.querySelector(".vault-html-frame")).toBeTruthy());
+    expect(container.querySelector("textarea.vault-editor")).toBeNull();
+  });
+
   it("does not offer editing for code files or truncated notes", async () => {
     const first = await renderAndOpen([{ name: "data.json", type: "file", size: 10 }]);
     await waitFor(() => expect(first.container.querySelector(".vault-code")).toBeTruthy());

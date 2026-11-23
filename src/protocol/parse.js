@@ -9,11 +9,33 @@ import { effectiveTools } from "../agents/schema.js";
 
 const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 
+/* Some models imitate tool plumbing instead of using [[NAME: arg]] tags:
+   <tool_call> scaffolding and invented results such as
+   <<<TOOL_RESULT: {"path": "...", "model": "..."}>>>. That text is neither a
+   real tool call nor a real result — the interface itself writes results as
+   separate "TOOL RESULT (...)" messages. Remove it before parsing/displaying
+   so a hallucinated success can never be shown to the user or fed back to the
+   model as if it had happened. */
+const FABRICATED_RESULT_RE = /<{2,}\s*TOOL_RESULT\b[\s\S]*?>{2,}/gi;
+const TOOL_CALL_BLOCK_RE = /<(tool_call|tool_calls|function_call)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const TOOL_CALL_TAG_RE = /<\/?(tool_call|tool_calls|function_call|tool_result|function_result)\b[^>]*>/gi;
+const FABRICATED_RESULT_LINE_RE = /^[ \t]*TOOL RESULT \([^\n]*/gim;
+
+export function stripFabricatedToolOutput(text) {
+  if (typeof text !== "string") return "";
+  return text
+    .replace(FABRICATED_RESULT_RE, "")
+    .replace(TOOL_CALL_BLOCK_RE, "")
+    .replace(TOOL_CALL_TAG_RE, "")
+    .replace(FABRICATED_RESULT_LINE_RE, "")
+    .replace(/\n{3,}/g, "\n\n");
+}
+
 /* Remove model scratch markup (<think>…</think>) before any parsing.
    An unclosed <think> swallows the rest of the message. */
 export function stripMarkup(text) {
   if (typeof text !== "string") return "";
-  let t = text.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  let t = stripFabricatedToolOutput(text).replace(/<think>[\s\S]*?<\/think>/gi, "");
   const lower = t.toLowerCase();
   const open = lower.lastIndexOf("<think>");
   const close = lower.lastIndexOf("</think>");
@@ -32,11 +54,50 @@ function matchToolLine(rawLine) {
   const m = line.match(/^\s*(\[{1,2})\s*([A-Z][A-Z0-9]*)\s*:(.*)$/);
   if (!m) return null;
   const content = m[3].replace(/\s+$/, "");
-  const trailing = content.match(/\]+$/);
-  const closeCount = trailing ? trailing[0].length : 0;
-  if (closeCount === 0) return { name: m[2], arg: "", unclosed: true };
-  const strip = Math.min(m[1].length, closeCount);
-  return { name: m[2], arg: content.slice(0, content.length - strip).trim() };
+  // Find the FIRST closer, not only trailing brackets: models often start a
+  // WRITE body on the same line, e.g. [[WRITE: path]]<!DOCTYPE html>.
+  const closer = content.match(/\]+/);
+  if (!closer) return { name: m[2], arg: "", unclosed: true };
+  const strip = Math.min(m[1].length, closer[0].length);
+  // Extra brackets in the closer belong to the argument (echo [x]]] -> echo [x]).
+  const arg = (content.slice(0, closer.index) + "]".repeat(closer[0].length - strip)).trim();
+  const inlineBody = content.slice(closer.index + closer[0].length).trim();
+  return { name: m[2], arg, inlineBody: inlineBody || undefined };
+}
+
+/**
+ * User-visible text of a turn: tool/delegate lines (and WRITE bodies) removed.
+ * Fenced code and inline code are preserved verbatim, so a tag shown as an
+ * example is never executed or silently deleted from the transcript.
+ * Used by the streaming UI for display only — parseTurn is the single front
+ * door for *actions*.
+ */
+export function visibleText(rawText) {
+  const text = stripMarkup(rawText);
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  let inFence = false;
+  let inWriteBody = false;
+  for (const raw of lines) {
+    if (FENCE_RE.test(raw)) {
+      inFence = !inFence;
+      out.push(raw);
+      continue;
+    }
+    if (inFence) { out.push(raw); continue; }
+    if (inWriteBody) {
+      if (MATCH_CLOSER.test(raw)) inWriteBody = false;
+      continue;
+    }
+    if (matchDelegate(raw)) continue;
+    const t = matchToolLine(raw);
+    if (t) {
+      if (isTool(t.name) && TOOLS[t.name].body) inWriteBody = true;
+      continue;
+    }
+    out.push(raw);
+  }
+  return out.join("\n").trim();
 }
 
 /* A delegation tag occupies a whole line: [DELEGATE: Name — task]. */
@@ -118,7 +179,7 @@ export function parseTurn(rawText, agent, opts = {}) {
       if (closerIdx === -1) {
         return error(`The WRITE tag was truncated and no [[/WRITE]] closer followed — Nothing was saved. Re-send the complete file.`);
       }
-      body = lines.slice(first.index + 1, closerIdx).join("\n");
+      body = [...(first.inlineBody ? [first.inlineBody] : []), ...lines.slice(first.index + 1, closerIdx)].join("\n");
       // A fence wrapped around the whole file is packaging, not content.
       if (/^\s*`{3,}[^\n]*\n?/.test(body) && /`{3,}\s*$/.test(body)) {
         body = body.replace(/^\s*`{3,}[^\n]*\n/, "").replace(/\n?`{3,}\s*$/, "");

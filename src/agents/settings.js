@@ -8,6 +8,15 @@ import { ZAZU, ZAZU_FAST_MODELS, ZAZU_LOCAL_MODELS, FUTURE_AGENTS, resolveSystem
 
 const SETTINGS_KEY = "agentic_os_agent_settings_v2";
 export const SETTINGS_EVENT = "agentic_os-agent-settings-changed";
+// The Artist generates images on this machine via ComfyUI (127.0.0.1:8188).
+// Cloudflare models remain selectable in the Agents tab, but local is default.
+export const LOCAL_IMAGE_MODEL_ID = "local-flux-2-klein-4b";
+const IMAGE_MODEL_VERSION = 2;
+
+// One-time migrations for skills newly added to an agent's defaults, so an
+// existing saved profile gains them without losing the user's own selections.
+const SKILLS_VERSION = 2;
+const SKILL_ADDITIONS = { 2: { coder: ["frontend-design"] } };
 
 function defaults(agentId) {
   const agent = agentId === "zazu" ? ZAZU : FUTURE_AGENTS.find((a) => a.id === agentId);
@@ -23,7 +32,8 @@ function defaults(agentId) {
       fallbackModel: "",
       localModel: ZAZU_LOCAL_MODELS[0].id,
       skills: [],
-      imageModel: "flux-2-klein-9b",
+      skillsVersion: SKILLS_VERSION,
+      imageModel: LOCAL_IMAGE_MODEL_ID,
       voice: true,
       ttsEngine: "kokoro",
       ttsVoice: "",
@@ -41,7 +51,8 @@ function defaults(agentId) {
     fallbackModel: "",
     localModel: ZAZU_LOCAL_MODELS[0].id,
     skills: agent.defaultSkills || [],
-    ...(agentId === "artist" ? { imageModel: "flux-2-klein-9b" } : {}),
+    skillsVersion: SKILLS_VERSION,
+    ...(agentId === "artist" ? { imageModel: LOCAL_IMAGE_MODEL_ID, imageModelVersion: IMAGE_MODEL_VERSION } : {}),
     voice: agentId === "zazu",
     ttsEngine: "kokoro",
     ttsVoice: "",
@@ -64,6 +75,26 @@ export function loadAgentSettings(agentId) {
     if (!stored.system || stored.system === oldGenericPrompt || versionOutdated) {
       merged.system = base.system;
       merged.promptVersion = base.promptVersion;
+    }
+    // Add skills introduced after this profile was first saved.
+    const skillsVersion = Number(stored.skillsVersion ?? 1);
+    if (skillsVersion < SKILLS_VERSION) {
+      merged.skills = Array.isArray(merged.skills) ? [...merged.skills] : [];
+      for (let v = skillsVersion + 1; v <= SKILLS_VERSION; v++) {
+        for (const slug of SKILL_ADDITIONS[v]?.[agentId] ?? []) {
+          if (!merged.skills.includes(slug)) merged.skills.push(slug);
+        }
+      }
+    }
+    merged.skillsVersion = SKILLS_VERSION;
+    // One-time: the Artist defaulted to the Cloudflare 9B model. Move existing
+    // profiles that never changed it onto the local ComfyUI model. An explicit
+    // choice of any other model is left untouched.
+    if (agentId === "artist") {
+      if (Number(stored.imageModelVersion ?? 1) < IMAGE_MODEL_VERSION && stored.imageModel === "flux-2-klein-9b") {
+        merged.imageModel = LOCAL_IMAGE_MODEL_ID;
+      }
+      merged.imageModelVersion = IMAGE_MODEL_VERSION;
     }
     return merged;
   } catch {

@@ -10,6 +10,7 @@ import { ZAZU, FUTURE_AGENTS } from "../agents/zazu";
 import { loadAgentSettings, saveAgentSettings, resetAgentSettings, SETTINGS_EVENT } from "../agents/settings";
 import ModelSelect from "./ModelSelect";
 import { catalogLabel, fetchImageModels, fetchSkills, fetchRoutines, streamChat } from "../utils/api";
+import { LOCAL_IMAGE_MODEL_ID } from "../agents/settings";
 import { AGENT_ACTIVITY_EVENT } from "../utils/agentActivity";
 import zazuAvatar from "../assets/zazu-avatar.jpg";
 import ResizeHandle from "./ResizeHandle";
@@ -68,7 +69,6 @@ export default function Agents() {
   const [cloudflareLimited, setCloudflareLimited] = useState(false);
   const [installedSkills, setInstalledSkills] = useState([]);
   const [skillsLoading, setSkillsLoading] = useState(true);
-  const [skillsError, setSkillsError] = useState("");
   const [browserVoices, setBrowserVoices] = useState([]);
 
   const selectedProfile = selectedAgentId === "zazu" ? ZAZU : FUTURE_AGENTS.find((agent) => agent.id === selectedAgentId);
@@ -82,7 +82,6 @@ export default function Agents() {
   function selectAgent(agentId) {
     setSelectedAgentId(agentId);
     setSettings(loadAgentSettings(agentId));
-    setSkillsError("");
     setTestResult(null);
   }
 
@@ -209,11 +208,6 @@ export default function Agents() {
 
   function toggleSkill(slug) {
     const current = settings.skills || [];
-    if (!current.includes(slug) && current.length >= 8) {
-      setSkillsError("Each agent can use up to 8 skills. Remove one before assigning another.");
-      return;
-    }
-    setSkillsError("");
     update({ skills: current.includes(slug) ? current.filter((id) => id !== slug) : [...current, slug] });
   }
 
@@ -340,7 +334,7 @@ export default function Agents() {
               <p className="settings-hint">Tool access is defined per profile and enforced by the local runner. Skills never grant additional permissions.</p>
             </div>
             <div className="agent-capability-block agent-skill-block">
-              <div className="agent-capability-label"><BookOpen size={13} /> Installed skills <span>{selectedSkills.length}/8 assigned</span></div>
+              <div className="agent-capability-label"><BookOpen size={13} /> Installed skills <span>{selectedSkills.length} assigned</span></div>
               {skillsLoading ? <p className="settings-hint">Loading installed skills…</p> : installedSkills.length ? (
                 <div className="agent-skill-grid">
                   {installedSkills.map((skill) => {
@@ -354,7 +348,6 @@ export default function Agents() {
                   })}
                 </div>
               ) : <p className="settings-hint">No skills installed yet. Add a skill from the Skills tab.</p>}
-              {skillsError && <p className="settings-hint warning">{skillsError}</p>}
               <button type="button" className="agent-manage-skills" onClick={openSkillsTab}>Browse and install skills <ArrowUpRight size={13} /></button>
             </div>
           </section>
@@ -373,7 +366,7 @@ export default function Agents() {
               <label>Image model</label>
               <select
                 className="model-select wide"
-                value={settings.imageModel || "flux-2-klein-9b"}
+                value={settings.imageModel || LOCAL_IMAGE_MODEL_ID}
                 onChange={(e) => update({ imageModel: e.target.value })}
               >
                 {imageModels.map((model) => (
@@ -381,7 +374,7 @@ export default function Agents() {
                     {model.label}{model.available ? ` — ${model.note}` : " — configure Cloudflare credentials"}
                   </option>
                 ))}
-                {!imageModels.length && <option value="flux-2-klein-9b">FLUX.2 Klein 9B</option>}
+                {!imageModels.length && <option value={LOCAL_IMAGE_MODEL_ID}>FLUX.2 Klein 4B (Local)</option>}
               </select>
               <p className={`settings-hint ${imageProviderConfigured ? "" : "warning"}`}>
                 {imageProviderConfigured

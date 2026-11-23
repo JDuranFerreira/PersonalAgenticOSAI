@@ -111,16 +111,43 @@ export function createWakeListener({ wakeWord = "zazu", onHeard, onInterim, onEr
 
   let stopped = false;
   let rec = null;
+  let restartTimer = null;
+  let generation = 0;       // callbacks from a recycled recogniser are ignored
+  let lastActivityAt = Date.now();
   const matcher = createWakeMatcher(wakeWord, { onHeard, onInterim, isMuted, getRequireWake });
 
-  function start() {
-    if (stopped) return;
-    rec = new SpeechRecognition();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = "en-US";
+  // Chrome's continuous mode is fragile: after a few silence-driven end/restart
+  // cycles it can stay "running" while silently delivering no results. Use
+  // one-shot recognition with an explicit restart, plus a watchdog that recycles
+  // an instance which emits no events at all (the classic "worked once" failure).
+  function scheduleRestart(delay) {
+    if (stopped || restartTimer) return;
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      start();
+    }, delay);
+  }
 
-    rec.onresult = (event) => {
+  function start() {
+    if (stopped || rec) return;
+    const gen = ++generation;
+    lastActivityAt = Date.now();
+
+    let instance;
+    try {
+      instance = new SpeechRecognition();
+    } catch {
+      scheduleRestart(1000);
+      return;
+    }
+    rec = instance;
+    instance.continuous = false;   // one utterance, then a clean restart
+    instance.interimResults = true;
+    instance.lang = "en-US";
+
+    instance.onresult = (event) => {
+      if (stopped || gen !== generation) return;
+      lastActivityAt = Date.now();
       let finalText = "";
       let interimText = "";
       for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -132,31 +159,61 @@ export function createWakeListener({ wakeWord = "zazu", onHeard, onInterim, onEr
       if (finalText.trim()) matcher(finalText);
     };
 
-    rec.onerror = (event) => {
+    instance.onerror = (event) => {
+      if (stopped || gen !== generation) return;
+      lastActivityAt = Date.now();
       // "no-speech" and "aborted" are normal for a persistent listener
       if (event.error !== "no-speech" && event.error !== "aborted" && onError) {
         onError(event.error);
       }
     };
 
-    rec.onend = () => {
-      if (!stopped) setTimeout(start, 250); // keep listening
+    instance.onend = () => {
+      if (stopped || gen !== generation) return;
+      lastActivityAt = Date.now();
+      rec = null;
+      scheduleRestart(250);
     };
 
     try {
-      rec.start();
+      instance.start();
     } catch {
-      // start() throws if already started — harmless
+      // start() throws if an instance is already running — recycle it cleanly
+      // instead of losing the listener forever.
+      if (rec === instance) rec = null;
+      scheduleRestart(500);
     }
   }
+
+  function recycle() {
+    if (stopped) return;
+    const old = rec;
+    generation++;            // make the old instance's callbacks inert
+    if (old) {
+      try { old.onresult = old.onend = old.onerror = null; old.stop(); } catch { /* already stopped */ }
+    }
+    rec = null;
+    scheduleRestart(250);
+  }
+
+  // If a recogniser emits no events for 20 s it is dead — start a fresh one.
+  const watchdog = setInterval(() => {
+    if (stopped) return;
+    if (rec && Date.now() - lastActivityAt > 20000) recycle();
+  }, 5000);
 
   start();
 
   return {
     stop() {
       stopped = true;
-      if (rec) {
-        try { rec.stop(); } catch { /* already stopped */ }
+      clearTimeout(restartTimer);
+      clearInterval(watchdog);
+      generation++;
+      const old = rec;
+      rec = null;
+      if (old) {
+        try { old.onresult = old.onend = old.onerror = null; old.stop(); } catch { /* already stopped */ }
       }
     },
   };
@@ -240,27 +297,35 @@ export function createRecorderWakeListener({ wakeWord = "zazu", onHeard, onInter
     let speaking = false;
     let spokenMs = 0;
     let silenceMs = 0;
+    let segmentSpokenMs = 0; // captured at stop; onstop fires asynchronously
 
     function startSegment() {
-      recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      const seg = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
       const chunks = [];
-      const usedMime = recorder.mimeType || mime || "audio/webm";
-      recorder.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data); };
-      recorder.onstop = () => {
-        recorder = null;
+      const usedMime = seg.mimeType || mime || "audio/webm";
+      seg.ondataavailable = (e) => { if (e.data?.size) chunks.push(e.data); };
+      seg.onstop = () => {
+        // A newer segment may already own `recorder` — never clear that.
+        if (recorder === seg) recorder = null;
         if (stopped) return;
-        if (spokenMs < MIN_SPEECH_MS) return; // background noise, ignore
+        if (segmentSpokenMs < MIN_SPEECH_MS) return; // background noise, ignore
         const blob = new Blob(chunks, { type: usedMime });
         if (blob.size < 1024) return;
         transcribe(blob)
           .then((text) => matcher(text))
           .catch((err) => onError?.(String(err.message || err)));
       };
-      recorder.start();
+      recorder = seg;
+      seg.start();
     }
 
     function stopSegment() {
-      if (recorder && recorder.state === "recording") recorder.stop();
+      if (recorder && recorder.state === "recording") {
+        // Capture this segment's duration before the next segment can reset
+        // the shared counter in the metering loop.
+        segmentSpokenMs = spokenMs;
+        recorder.stop();
+      }
     }
 
     meter = setInterval(() => {

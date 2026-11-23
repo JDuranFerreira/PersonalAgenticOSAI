@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import net from "node:net";
 
 export const LOCAL_HOST = "127.0.0.1";
 const ALLOWED_ORIGINS = new Set([
@@ -7,8 +8,22 @@ const ALLOWED_ORIGINS = new Set([
   "http://127.0.0.1:5174",
 ]);
 
+// <img> subresource requests do not send an Origin header, so the chat's
+// generated-image links and Vault thumbnails need a narrow no-Origin path.
+// Only image files inside Vault/Images qualify; everything else still
+// requires the local UI Origin.
+export function isImageRawPath(rawPath) {
+  const p = String(rawPath ?? "").replace(/\\/g, "/").trim().toLowerCase();
+  if (!p.startsWith("vault/images/")) return false;
+  if (p.includes("..") || p.includes(":") || p.startsWith("/")) return false;
+  return /\.(?:png|jpe?g|gif|webp|bmp|avif)$/.test(p);
+}
+
 export function isOriginAllowed(origin) {
-  return !origin || ALLOWED_ORIGINS.has(origin);
+  // A missing Origin is NOT a browser request from the UI. Allowing it made
+  // the loopback proxy callable by any page via DNS rebinding / form posts.
+  // The server's own internal calls authenticate with a private token instead.
+  return Boolean(origin) && ALLOWED_ORIGINS.has(origin);
 }
 
 function canonicalPath(candidate) {
@@ -38,6 +53,56 @@ export function isPathWithinRoots(target, roots) {
     const rootLower = normalizedRoot.toLowerCase();
     return targetLower === rootLower || targetLower.startsWith(rootLower + path.sep.toLowerCase());
   });
+}
+
+/* ---- SSRF address checks (shared with the proxy's web fetch) ---- */
+export function isPublicIp(address) {
+  let ip = String(address ?? "").toLowerCase();
+  // IPv4-mapped IPv6 (::ffff:127.0.0.1) is loopback, not a public address.
+  const mapped = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mapped) ip = mapped[1];
+  if (net.isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return !(a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224);
+  }
+  if (net.isIP(ip) === 6) {
+    return ip === "::1" ? false : !(ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80:") || ip === "::" || ip.startsWith("2001:db8:"));
+  }
+  return false;
+}
+
+/* ---- Shell command gate for the BASH tool ---- */
+const BASH_BLOCKED_PREFIXES = [
+  "rm ", "del ", "rmdir ", "rd ", "erase ", "deltree ", "format ", "mkfs ",
+  "fdisk ", "diskpart ", "dd ", "shred ", "wipe ", "shutdown ", "reboot ",
+  "poweroff ", "halt ", "init ", "kill ", "taskkill ", "pkill ", "killall ",
+  "sudo ", "runas ", "reg ", "regedit ", "dism ", "sfc ", "bcdedit ", "bootrec ",
+  "chkdsk ", "defrag ", "mount ", "umount ", "mkfs.", "mkswap",
+];
+const BASH_BLOCKED_SHELLS = new Set([
+  "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+  "bash", "sh", "wsl", "wsl.exe", "start", "call", "rundll32", "regsvr32",
+  "mshta", "cscript", "wscript",
+]);
+
+export function isBashCommandBlocked(cmd) {
+  // Leading whitespace must not hide a blocked command, and the tool contract
+  // is ONE simple command: chaining, redirection and substitution are never
+  // needed, so reject the metacharacters themselves instead of guessing
+  // prefixes (the old checks missed "  del x", "cmd /c del" and "echo hi>x").
+  const lower = String(cmd ?? "").replace(/^[\s\u00a0]+/, "").toLowerCase();
+  if (!lower) return true;
+  for (const prefix of BASH_BLOCKED_PREFIXES) {
+    if (lower.startsWith(prefix.trimEnd())) return true;
+  }
+  if (/[|&;<>`]|\$\(/.test(lower)) return true;
+  const first = lower.split(/[\s"']/).find(Boolean) || "";
+  if (BASH_BLOCKED_SHELLS.has(first)) return true;
+  // Inline interpreters execute arbitrary code with no visible command name.
+  if (/\b(?:node|nodejs|python3?|ruby|perl|php|lua|deno)\s+-[a-z]*[ec]\b/.test(lower)) return true;
+  if (/\b(?:powershell|pwsh|cmd)\s+-(?:c|command|encodedcommand)\b/.test(lower)) return true;
+  return false;
 }
 
 const AUDIT_SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage", ".vite"]);

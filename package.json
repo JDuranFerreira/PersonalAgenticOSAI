@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "vitest run",
+    "test": "vitest run && node --test tests/protocol.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

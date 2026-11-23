@@ -391,7 +391,7 @@ export async function fetchSkills() {
 }
 
 // Skills are read on every message send (buildHistory) — cache them briefly so
-// repeat sends don't re-fetch up to 8 SKILL.md files each time.
+// repeat sends don't re-fetch every SKILL.md file each time.
 const skillCache = new Map(); // key -> { at, data }
 const SKILL_CACHE_MS = 10 * 60 * 1000;
 

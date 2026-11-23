@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Chat from "../src/components/Chat.jsx";
+import { fsList, fsRead, readSkill } from "../src/utils/api";
 import { createDelegationConversation, updateDelegationConversation } from "../src/utils/delegationConversations.js";
 
 const streamChatMock = vi.fn();
@@ -12,9 +13,11 @@ vi.mock("../src/utils/api", async (importOriginal) => {
     ...actual,
     fetchModels: vi.fn(async () => ({ models: {} })),
     readSkill: vi.fn(async (slug) => ({ name: slug, content: `Test instructions for ${slug}` })),
+    ragQuery: vi.fn(async () => []),
     streamChat: (...args) => streamChatMock(...args),
     generateCloudImage: (...args) => generateCloudImageMock(...args),
     fsList: vi.fn(async (dir) => ({ path: dir, entries: [{ type: "dir", name: "Blind Delivery" }] })),
+    fsRead: vi.fn(async (file) => ({ path: file, content: `Contents of ${file}`, truncated: false })),
   };
 });
 vi.mock("../src/components/ResizeHandle.jsx", () => ({ default: () => null }));
@@ -31,6 +34,10 @@ beforeEach(() => {
   streamChatMock.mockImplementation(() => reply("Assistant reply"));
   generateCloudImageMock.mockReset();
   generateCloudImageMock.mockResolvedValue({ model: "FLUX.2 Klein 4B (Local)", path: "Vault/Images/test.png" });
+  readSkill.mockReset();
+  readSkill.mockImplementation(async (slug) => ({ name: slug, content: `Test instructions for ${slug}` }));
+  fsRead.mockReset();
+  fsRead.mockImplementation(async (file) => ({ path: file, content: `Contents of ${file}`, truncated: false }));
 });
 afterEach(() => cleanup());
 
@@ -67,12 +74,16 @@ describe("chat turn handling", () => {
     const request = streamChatMock.mock.calls.at(-1)[0];
     expect(request.messages[0].content).toContain("You are Tutor");
     expect(request.messages[0].content).toContain("Test instructions for polish-tutor");
-    expect(request.messages[0].content).toContain("CHAT TOOLS");
-    expect(JSON.parse(localStorage.getItem("agentic_os_conversations"))[0].agentId).toBe("tutor");
+    expect(request.messages[0].content).toContain("YOUR TOOLS (only these)");
+    expect(request.messages[0].content).toContain("CONTEXT");
+    await waitFor(() => {
+      const stored = JSON.parse(localStorage.getItem("agentic_os_conversations"));
+      expect(stored?.[0]?.agentId).toBe("tutor");
+    });
   });
 
   it("executes a scoped tool tag and feeds the result back for a final answer", async () => {
-    streamChatMock.mockImplementationOnce(() => reply("Checking the projects [[LIST: AIAccess/Projects]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Checking the projects.\n[[LIST: AIAccess/Projects]]"));
     streamChatMock.mockImplementationOnce(() => reply("Found the Blind Delivery project."));
     const { container } = render(<Chat />);
     const input = await screen.findByPlaceholderText("Message the agent...");
@@ -86,9 +97,67 @@ describe("chat turn handling", () => {
     expect(JSON.stringify(followUp.messages)).toContain("Blind Delivery");
   });
 
+  it("feeds a full-length READ result back to the model", async () => {
+    const fullDoc = `FULL_DOC_MARKER_${"y".repeat(20000)}`;
+    fsRead.mockImplementation(async () => ({ path: "Projects/Blind Delivery/doc.md", content: fullDoc, truncated: false }));
+    streamChatMock.mockImplementationOnce(() => reply("Reading.\n[[READ: Projects/Blind Delivery/doc.md]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Done."));
+    const { container } = render(<Chat />);
+    const input = await screen.findByPlaceholderText("Message the agent...");
+    fireEvent.change(input, { target: { value: "Read the document" } });
+    fireEvent.click(container.querySelector(".send-btn"));
+
+    expect(await screen.findByText("Done.")).toBeTruthy();
+    const followUp = streamChatMock.mock.calls.at(-1)[0];
+    expect(JSON.stringify(followUp.messages)).toContain(fullDoc);
+    expect(followUp.maxTokens).toBe(32768);
+  });
+
+  it("loads every assigned skill without an eight-skill cap", async () => {
+    const slugs = Array.from({ length: 10 }, (_, i) => `skill-${i + 1}`);
+    localStorage.setItem("agentic_os_agent_settings_v2", JSON.stringify({ zazu: { skills: slugs } }));
+    const { container } = render(<Chat />);
+    const input = await screen.findByPlaceholderText("Message the agent...");
+    fireEvent.change(input, { target: { value: "Hello" } });
+    fireEvent.click(container.querySelector(".send-btn"));
+    await screen.findByText("Assistant reply");
+
+    expect(readSkill).toHaveBeenCalledTimes(10);
+    const request = streamChatMock.mock.calls.at(-1)[0];
+    for (const slug of slugs) expect(request.messages[0].content).toContain(`### ${slug}`);
+  });
+
+  it("injects full skill content without truncation", async () => {
+    const longContent = `LONG_SKILL_MARKER_${"x".repeat(20000)}`;
+    readSkill.mockImplementation(async () => ({ name: "long-skill", content: longContent }));
+    localStorage.setItem("agentic_os_agent_settings_v2", JSON.stringify({ zazu: { skills: ["long-skill"] } }));
+    const { container } = render(<Chat />);
+    const input = await screen.findByPlaceholderText("Message the agent...");
+    fireEvent.change(input, { target: { value: "Hello" } });
+    fireEvent.click(container.querySelector(".send-btn"));
+    await screen.findByText("Assistant reply");
+
+    const request = streamChatMock.mock.calls.at(-1)[0];
+    expect(request.messages[0].content).toContain(longContent);
+  });
+
+  it("does not execute a tool tag shown inside a code fence", async () => {
+    const codeExample = "Here is the syntax:\n```\n[[LIST: AIAccess/Projects]]\n```";
+    streamChatMock.mockImplementationOnce(() => reply(codeExample));
+    const { container } = render(<Chat />);
+    const input = await screen.findByPlaceholderText("Message the agent...");
+    fireEvent.change(input, { target: { value: "Show me the LIST syntax" } });
+    fireEvent.click(container.querySelector(".send-btn"));
+
+    expect(await screen.findByText(/Here is the syntax/)).toBeTruthy();
+    expect(fsList).not.toHaveBeenCalled();
+    expect(streamChatMock).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("[[LIST: AIAccess/Projects]]"); // kept as an example
+  });
+
   it("generates only one image even when the model emits a second IMAGE tag", async () => {
-    streamChatMock.mockImplementationOnce(() => reply("Creating [[IMAGE: a red bicycle]]"));
-    streamChatMock.mockImplementationOnce(() => reply("Let me also try [[IMAGE: a blue bicycle]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Creating the image.\n[[IMAGE: a red bicycle]]"));
+    streamChatMock.mockImplementationOnce(() => reply("Let me also try.\n[[IMAGE: a blue bicycle]]"));
     streamChatMock.mockImplementationOnce(() => reply("Done - the image is in Vault/Images."));
     const { container } = render(<Chat />);
     const agentSelect = await screen.findByLabelText("Chat as");
@@ -140,6 +209,9 @@ describe("chat turn handling", () => {
     const input = await screen.findByPlaceholderText("Message the agent...");
     fireEvent.change(input, { target: { value: "Cancel this" } });
     fireEvent.click(container.querySelector(".send-btn"));
+    // The Stop button appears before the async history is built; wait until
+    // the provider stream actually starts so the abort assertion is meaningful.
+    await waitFor(() => expect(requestSignal).toBeDefined());
     const stop = await screen.findByText("Stop");
     fireEvent.click(stop.closest("button"));
     expect(requestSignal.aborted).toBe(true);

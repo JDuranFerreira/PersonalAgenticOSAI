@@ -7,13 +7,17 @@
    Settings (persona, model, wake word, voice) are edited in the Agents tab.
    ========================================================================== */
 import { useState, useEffect, useRef, useCallback } from "react";
-import { streamChat, fsList, fsRead, fsWrite, fsRawUrl, bashShell, webSearch, webFetch, generateCloudImage, calendarList, calendarCreate, fetchProjects, readSkill, learnNote, fetchOverview, fetchMemory, createRoutineFromDescription, syncFreeModels, ragQuery } from "../utils/api";
+import { streamChat, fsList, fsRead, fsWrite, fsMove, fsRawUrl, bashShell, webSearch, webFetch, generateCloudImage, calendarList, calendarCreate, fetchProjects, readSkill, learnNote, fetchOverview, fetchMemory, createRoutineFromDescription, syncFreeModels, ragQuery } from "../utils/api";
+import { AGENTS, renderSystem } from "../agents/index";
+import { parseTurn, visibleText, stripFabricatedToolOutput } from "../protocol/parse";
+import { specialistOutcome } from "../protocol/outcome";
 import { isSttSupported, createWakeListener, createRecorderWakeListener, isRecorderFallbackPreferred, canWakeListen } from "../utils/stt";
 import { loadUiSettings } from "../utils/theme";
 import { speak, stopTts, isTtsSupported, speakKokoro, looksPolish } from "../utils/tts";
 import Message from "./Message";
-import { ZAZU, FUTURE_AGENTS, DELEGATE_RE, TOOL_RE, WRITE_RE, DETAILS_RE, resolveSystem } from "../agents/zazu";
-import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT } from "../agents/settings";
+import { ZAZU, FUTURE_AGENTS, DETAILS_RE, resolveSystem } from "../agents/zazu";
+import { loadAgentSettings, saveAgentSettings, SETTINGS_EVENT, LOCAL_IMAGE_MODEL_ID } from "../agents/settings";
+import { messagesHaveImages } from "../utils/messageContent";
 import { VAULT_OPEN_EVENT, VAULT_PENDING_KEY } from "../utils/vaultEvents";
 import { createDelegationConversation, updateDelegationConversation } from "../utils/delegationConversations";
 import { setAgentBusy } from "../utils/agentActivity";
@@ -21,9 +25,24 @@ import { catalogLabel } from "../utils/api";
 import zazuAvatar from "../assets/zazu-avatar.jpg";
 import { Mic, Ear, Volume2, VolumeX, SquareStop, ClipboardList, HelpCircle, Trash2, Send, ChevronDown } from "lucide-react";
 
-const MAX_TOOL_RESULT = 4000; // chars fed back to the model per tool result
+const MAX_TOOL_RESULT = 64 * 1024; // chars fed back per tool result; a full READ fits (server cap 60 KB)
+const AGENT_MAX_TOKENS = 32768;    // enough output for a whole-file WRITE
 const MAX_ITERATIONS = 35;     // tool-loop safety cap
 const MAX_IMAGES_PER_TURN = 1; // one generated image per request, even if the model asks for "variations"
+
+// A "Saved …" TOOL RESULT is the canonical signal that a WRITE succeeded —
+// the step label is generated before the result is known, so it cannot be used.
+const SAVED_STEP_RE = /^Saved\b/;
+const hasSavedWrite = (steps) => steps.some((s) => {
+  const output = String(s.output || "").trim();
+  return SAVED_STEP_RE.test(output) && !/^TOOL ERROR/i.test(output);
+});
+
+// Narrow file-creation intent. The old /create|write|make|build|html|page|file/
+// matched ordinary requests ("what files are in Projects?", "make a plan") and
+// made the verification guard fire constantly. Require both a write verb and a
+// file-like noun in the same clause (in either order).
+const FILE_WRITE_INTENT_RE = /\b(?:create|write|generate|save|make|build|add|implement|scaffold)\b[^.!?\n]*\b(?:files?|pages?|html|script|documents?|notes?|readme|config|module|component|css|js|jsx|ts|tsx|md|json|txt|yaml|yml|xml|sql|sh)\b|\b(?:files?|pages?|html|script|documents?|notes?|readme|config)\b[^.!?\n]*\b(?:create|write|generate|save|make|build|add|implement)\b/i;
 
 // Rate-limit / availability errors that justify trying the next fast model
 function isRetryableModelError(msg) {
@@ -90,7 +109,9 @@ export default function ZazuPanel() {
   const wakeModeRef = useRef({ keepListening: false, requireWake: false }); // set when the mic is armed
   const ttsActiveRef = useRef(false); // true while Zazu's own voice is playing
   const ttsEndedAtRef = useRef(0); // short cooldown after speech ends
+  const speechEpochRef = useRef(0); // invalidates onend callbacks from a previous turn
   const clearTtsState = () => {
+    speechEpochRef.current++;
     ttsActiveRef.current = false;
     ttsEndedAtRef.current = Date.now();
   };
@@ -147,39 +168,30 @@ export default function ZazuPanel() {
     setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...updates } : m)));
   }
 
-  function systemPrompt(agentId = activeAgentRef.current, agentSettings = settingsRef.current) {
-    const profile = agentId === "zazu"
-      ? ZAZU
-      : FUTURE_AGENTS.find((agent) => agent.id === agentId);
-    const base = agentSettings.system || resolveSystem(profile) || "You are a helpful specialist agent.";
-    let prompt = base;
-    if (agentId !== "zazu") {
-      const enabled = profile?.status === "ready";
-      prompt += enabled
-        ? `\n\nYour available tool names are: ${(profile.tools || []).join(", ")}. Use only these tools. When a tool tag is required, emit only that single tag (WRITE uses [[WRITE: path]], complete contents, [[/WRITE]]). Avoid repeating the same LIST/READ request; use its existing result and move on. Inspect only enough to act safely. If the task is too vague to act on, ask one focused question rather than exploring indefinitely. The tool loop is capped; use each step purposefully, and if you cannot complete the work, report the verified partial status without claiming success.`
-        : "\n\nThis profile is chat-only in the current app. Do not claim to access files, browse the web, generate images, or execute external actions. Give advice or a draft only.";
-    }
+  function systemPrompt(agentId = activeAgentRef.current, agentSettings = settingsRef.current, task = "") {
+    const profile = AGENTS[agentId] || AGENTS.zazu;
+    const delegated = agentId !== "zazu";
+    // Registry-composed prompt: CONTEXT (date/timezone/root), tool protocol,
+    // tool list, BASH rules and — for specialists — DELEGATED MODE plus the
+    // RETURN CONTRACT. The user's saved persona still wins.
+    const composedProfile = { ...profile, system: () => agentSettings.system || resolveSystem(profile) };
+    let prompt = renderSystem(composedProfile, { mode: delegated ? "delegated" : "direct", task });
     if (osContext) prompt += "\n\n--- OS KNOWLEDGE ---\n" + osContext;
     if (agentId === "zazu" && memory) prompt += "\n\n--- MEMORY (facts you learned) ---\n" + memory;
     if (agentId === "zazu") {
-      prompt += `\n\nCURRENT LOCAL DATE/TIME: ${new Date().toLocaleString()} (${Intl.DateTimeFormat().resolvedOptions().timeZone}). Use this as the reference for relative reminder dates; ask if the user's time is ambiguous.`;
       prompt += "\n\nCONNECTED SPECIALIST HANDOFF (current app capability): Coder, Scriber, Scout, Artist, Tutor, and Reviewer are executable. Emit [DELEGATE: Coder — task], [DELEGATE: Scriber — task], [DELEGATE: Scout — task], [DELEGATE: Artist — image brief], [DELEGATE: Tutor — lesson/task], or [DELEGATE: Reviewer — code to review] inline when appropriate. The interface runs the specialist now and gives you the result before you answer. Do not tell the user it is pending or say it will happen later.";
     }
     return prompt;
   }
 
-  async function buildAgentSystemPrompt(agentId, agentSettings) {
-    let prompt = systemPrompt(agentId, agentSettings);
-    const requestedSkills = [...new Set(agentSettings.skills || [])].slice(0, 8);
+  async function buildAgentSystemPrompt(agentId, agentSettings, task = "") {
+    let prompt = systemPrompt(agentId, agentSettings, task);
+    const requestedSkills = [...new Set(agentSettings.skills || [])];
     const loaded = [];
-    let skillBudget = 24000;
     for (const slug of requestedSkills) {
-      if (skillBudget <= 0) break;
       try {
         const skill = await readSkill(slug, "installed");
-        const text = skill.content.slice(0, Math.min(10000, skillBudget));
-        skillBudget -= text.length;
-        loaded.push(`### Skill: ${skill.name}\n${text}`);
+        loaded.push(`### Skill: ${skill.name}\n${skill.content}`);
       } catch (err) {
         loaded.push(`### Skill unavailable: ${slug}\nCould not load this installed skill: ${err.message}`);
       }
@@ -191,7 +203,8 @@ export default function ZazuPanel() {
   }
 
   async function buildHistory(extra = []) {
-    let prompt = await buildAgentSystemPrompt(activeAgentRef.current, settingsRef.current);
+    const lastTask = [...messages].reverse().find((m) => m.role === "user")?.content || "";
+    let prompt = await buildAgentSystemPrompt(activeAgentRef.current, settingsRef.current, String(lastTask).slice(0, 8000));
     // RAG: auto-retrieve Vault passages relevant to the user's latest message.
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
     if (lastUser && (lastUser.content || "").trim()) {
@@ -208,7 +221,7 @@ export default function ZazuPanel() {
     const hist = [{ role: "system", content: prompt }];
     for (const m of messages) {
       if (m.role === "user") hist.push({ role: "user", content: m.content });
-      else if (m.role === "agent" && m.raw) hist.push({ role: "assistant", content: m.raw });
+      else if (m.role === "agent") hist.push({ role: "assistant", content: m.raw || m.content });
     }
     hist.push(...extra);
     return hist;
@@ -237,10 +250,8 @@ export default function ZazuPanel() {
   const NAVIGATE_EVENT = "agentic_os_navigate";
 
   async function runTool(tool, arg, payload = "", agentId = activeAgentRef.current) {
-    const profile = agentId === "zazu"
-      ? { tools: ["LIST", "READ", "ASK", "LEARN", "MOVE", "NAVIGATE", "CALENDAR", "REMIND", "ROUTINE", "SYNC"] }
-      : FUTURE_AGENTS.find((agent) => agent.id === agentId);
-    if (!profile?.tools?.includes(tool)) return `TOOL ERROR: ${agentId} is not allowed to use ${tool}`;
+    const profile = AGENTS[agentId] || AGENTS.zazu;
+    if (!profile.tools.includes(tool)) return `TOOL ERROR: ${agentId} is not allowed to use ${tool}`;
     if (tool === "LIST") {
       const { path: full, entries } = await fsList(arg);
       const lines = entries
@@ -321,7 +332,7 @@ export default function ZazuPanel() {
     }
     if (tool === "IMAGE") {
       const image = await generateCloudImage({
-        modelId: loadAgentSettings("artist").imageModel || "flux-2-klein-9b",
+        modelId: loadAgentSettings("artist").imageModel || LOCAL_IMAGE_MODEL_ID,
         prompt: arg.trim(),
         width: 1024,
         height: 1024,
@@ -396,18 +407,19 @@ export default function ZazuPanel() {
 
   // ---------- Model fallback (server-side) ----------
   // The server now handles fallback chains. We just specify the chain to use.
-  async function* streamWithFallback({ messages, temperature, _notes, signal, agentSettings = settingsRef.current }) {
+  async function* streamWithFallback({ messages, temperature, maxTokens = AGENT_MAX_TOKENS, notes: _notes, signal, agent, agentSettings = settingsRef.current }) {
     const primary = agentSettings.model;
     const fallback = agentSettings.fallbackModel || "";
     const local = agentSettings.localModel || "";
-    const fallbackChain = "default";
+    const fallbackChain = messagesHaveImages(messages) ? "vision" : "default";
 
     for await (const chunk of streamChat({
       model: primary,
       messages,
       temperature,
+      maxTokens,
       fallbackChain,
-      agent: "zazu", // usage attribution on the server's health stats
+      agent: agent || "zazu", // usage attribution on the server's health stats
       // An explicit fallback means primary â†’ second choice â†’ local. With no
       // explicit second choice the server tries its cloud alternatives first.
       customChain: fallback ? [primary, fallback, local].filter(Boolean) : null,
@@ -435,12 +447,12 @@ export default function ZazuPanel() {
   async function runSpecialistLoop(agentId, task, signal, delegationId) {
     const agentSettings = loadAgentSettings(agentId);
     let history = [
-      { role: "system", content: await buildAgentSystemPrompt(agentId, agentSettings) },
+      { role: "system", content: await buildAgentSystemPrompt(agentId, agentSettings, task) },
       { role: "user", content: `Task from Zazu:\n${task}\n\nComplete this task using only your available tools, then report the outcome concisely.` },
     ];
     const steps = [];
     const notes = [];
-    const completedReads = new Set();
+    const completedReads = new Map(); // key -> full result, replayed on repeat instead of refused
     let final = "";
     let reachedStepLimit = true;
     // Repetition guards: break out when the model parrots the same turn.
@@ -449,6 +461,7 @@ export default function ZazuPanel() {
     let lastToolSig = "";
     let imagesGenerated = 0;
     let imageRefused = false;
+    let errorStreak = 0;
     const reportProgress = (activity) => {
       updateDelegationConversation({ delegationId, activity, status: "running" });
       setLedger((prev) => prev.map((entry) => entry.id === delegationId ? { ...entry, activity } : entry));
@@ -457,11 +470,13 @@ export default function ZazuPanel() {
     for (let iteration = 0; iteration < 35; iteration++) {
       reportProgress(iteration === 0 ? "Planning the task" : `Continuing after step ${steps.length}`);
       let turn = "";
-      for await (const chunk of streamWithFallback({ messages: history, temperature: 0.4, notes, signal, agentSettings })) {
+      for await (const chunk of streamWithFallback({ messages: history, temperature: 0.4, notes, signal, agent: agentId, agentSettings })) {
         turn += chunk;
       }
-      const writeMatch = turn.match(WRITE_RE);
-      const toolMatch = turn.match(TOOL_RE);
+      turn = stripFabricatedToolOutput(turn); // never feed invented results back
+      const specialistProfile = AGENTS[agentId] || AGENTS.zazu;
+      const parse = (text) => parseTurn(text, specialistProfile, { mode: "delegated", delegates: [] });
+      const parsed = parse(turn);
 
       // --- repetition guard: identical consecutive turn = stuck model ---
       const turnSig = turn.replace(/\s+/g, " ").trim().toLowerCase();
@@ -484,13 +499,21 @@ export default function ZazuPanel() {
         continue;
       }
 
-      if (!toolMatch) {
-        final = turn.replace(WRITE_RE, "").trim();
+      if (parsed.type === "error") {
+        errorStreak++;
+        history = [...history, { role: "assistant", content: turn },
+          { role: "user", content: `TOOL ERROR: ${parsed.message}\n\nEmit one valid tag on its own line, or deliver your final report with the STATUS block.` }];
+        if (errorStreak >= 3) break;
+        continue;
+      }
+      errorStreak = 0;
+      if (parsed.type !== "tool") {
+        final = visibleText(parsed.type === "delegate" ? `I cannot delegate tasks; only Zazu can.` : turn).trim();
         reachedStepLimit = false;
         break;
       }
 
-      const [, tool, arg] = toolMatch;
+      const { name: tool, arg, body } = parsed;
       if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
         if (imageRefused) break;
         imageRefused = true;
@@ -506,14 +529,16 @@ export default function ZazuPanel() {
       let result;
       const readKey = `${tool}:${arg.trim().toLowerCase()}`;
       if (["LIST", "READ"].includes(tool) && completedReads.has(readKey)) {
-        result = `This ${tool} request was already completed earlier. Use the existing result in context and continue with a different step or your report.`;
+        // Replay the full earlier result. Refusing a repeat left the model
+        // without the content it needed and was unique to the delegated loop.
+        result = completedReads.get(readKey);
       } else {
         try {
-          result = await runTool(tool, arg, writeMatch?.[2] || "", agentId);
+          result = await runTool(tool, arg, body || "", agentId);
         } catch (err) {
           result = `TOOL ERROR: ${err.message}`;
         }
-        if (["LIST", "READ"].includes(tool) && !result.startsWith("TOOL ERROR:")) completedReads.add(readKey);
+        if (["LIST", "READ"].includes(tool) && !result.startsWith("TOOL ERROR:")) completedReads.set(readKey, result);
       }
       const toolSig = `${tool}:${arg.replace(/\s+/g, " ").trim().toLowerCase()}`;
       const repeatWarn = toolSig === lastToolSig
@@ -543,18 +568,27 @@ export default function ZazuPanel() {
       ];
       let reportTurn = "";
       try {
-        for await (const chunk of streamWithFallback({ messages: reportHistory, temperature: 0.3, signal, agentSettings })) reportTurn += chunk;
+        for await (const chunk of streamWithFallback({ messages: reportHistory, temperature: 0.3, signal, agent: agentId, agentSettings })) reportTurn += chunk;
       } catch { /* retain a deterministic partial report below */ }
-      const reportHadTool = TOOL_RE.test(reportTurn) || WRITE_RE.test(reportTurn);
-      final = reportHadTool ? "" : reportTurn.trim();
+      final = parse(reportTurn).type === "text" ? reportTurn.trim() : "";
       if (!final) {
         final = `I couldn't finish within the tool-step budget. I completed ${steps.length} tool step${steps.length === 1 ? "" : "s"}; the task may be incomplete. No further changes are confirmed.`;
       }
     }
     if (!final && !reachedStepLimit) final = "The specialist completed the available tool steps but returned no final summary.";
-    const writeCalled = steps.some((s) => s.label.startsWith("Saved"));
+    const writeCalled = hasSavedWrite(steps);
     const stepSummary = steps.length ? `\n\nTool actions:\n${steps.map((s) => `- ${s.label}: ${s.output}`).join("\n")}` : "";
-    return { ok: !reachedStepLimit, text: `${final}${stepSummary}`.slice(0, MAX_TOOL_RESULT), writeCalled };
+    // Reaching the step cap does not by itself mean failure — see outcome.js.
+    const ret = specialistOutcome({ finalText: final, steps, reachedStepLimit });
+    const ok = ret.ok;
+    return {
+      ok,
+      text: `${final}${stepSummary}`.slice(0, MAX_TOOL_RESULT),
+      writeCalled,
+      status: ret.status,
+      question: ret.question,
+      artifacts: ret.artifacts,
+    };
   }
 
   // ---------- Task execution (typed or spoken) ----------
@@ -580,9 +614,15 @@ export default function ZazuPanel() {
     const steps = [];      // { label, output } working log for the details section
     const modelNotes = []; // fallback notes from streamWithFallback
     const delegationIds = [];
+    // Real write outcomes from delegated specialists. Zazu has no WRITE tool,
+    // so these — not Zazu's own steps — are what the final guard must consult.
+    let delegatedWriteAttempted = false;
+    let delegatedWriteSucceeded = false;
 
     try {
       history = await buildHistory([{ role: "user", content: text }]);
+      const zazuProfile = AGENTS[activeAgentRef.current] || AGENTS.zazu;
+      const parse = (text) => parseTurn(text, zazuProfile, { mode: "direct", delegates: FUTURE_AGENTS });
       // Repetition guards: free models sometimes parrot the same turn (and the
       // same failing tool call) forever — detect it and break the loop.
       let lastTurnSig = "";
@@ -590,6 +630,7 @@ export default function ZazuPanel() {
       let lastToolSig = "";
       let imagesGenerated = 0;
       let imageRefused = false;
+      let errorStreak = 0;
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         if (controller.signal.aborted) throw new DOMException("Stopped by user", "AbortError");
         // --- one model turn ---
@@ -602,6 +643,7 @@ export default function ZazuPanel() {
         })) {
           turn += chunk;
         }
+        turn = stripFabricatedToolOutput(turn); // never feed invented results back
         // --- repetition guard: identical consecutive turn = stuck model ---
         const turnSig = turn.replace(/\s+/g, " ").trim().toLowerCase();
         const isRepeat = turnSig && turnSig === lastTurnSig;
@@ -636,7 +678,7 @@ export default function ZazuPanel() {
             forced += chunk;
           }
           raw += (raw ? "\n\n" : "") + forced;
-          finalTurn = forced.trim() || turn;
+          finalTurn = visibleText(forced) || turn;
           break;
         }
         if (turnRepeats === 1) {
@@ -650,15 +692,14 @@ export default function ZazuPanel() {
           continue;
         }
 
-        // Dispatch specialist tags instead of leaving them as pending ledger entries.
+        // One parser for delegations AND tool calls in this turn.
         const delegationResults = [];
-        const turnDelegations = activeAgentRef.current === "zazu" ? [...turn.matchAll(DELEGATE_RE)] : [];
-        for (const m of turnDelegations) {
-          const requestedName = m[1].trim();
-          const task = m[2].trim();
-          const specialist = FUTURE_AGENTS.find((agent) =>
-            agent.id.toLowerCase() === requestedName.toLowerCase() || agent.name.toLowerCase() === requestedName.toLowerCase()
-          );
+        const turnParsed = parse(turn);
+        const turnDelegations = turnParsed.type === "delegate" ? turnParsed.delegations : [];
+        for (const d of turnDelegations) {
+          const specialist = FUTURE_AGENTS.find((agent) => agent.id === d.agent);
+          const requestedName = specialist?.name || d.agent;
+          const task = d.task;
           const item = {
             id: crypto.randomUUID(),
             agent: specialist?.name || requestedName,
@@ -690,15 +731,23 @@ export default function ZazuPanel() {
             }
           }
           if (controller.signal.aborted) throw new DOMException("Stopped by user", "AbortError");
-          // Verify Coder actually wrote a file when asked to create one
+          // Verify that a write-capable specialist actually wrote the file.
+          // This uses the specialist's real tool outcome (writeCalled), not
+          // keyword inference. On failure, report honestly instead of sending
+          // Zazu into a blind re-delegation loop with the same small model.
           if (
             result.ok &&
-            specialist?.id === "coder" &&
-            /create|write|make|build|html|page|file/i.test(task) &&
+            specialist?.tools?.includes("WRITE") &&
+            FILE_WRITE_INTENT_RE.test(task) &&
             !result.writeCalled
           ) {
             result.ok = false;
-            result.text = "Task not completed: Coder did not actually write the file. No [[WRITE]] call was made. Please re-delegate with explicit instructions to write the file contents.";
+            result.text = "No file was created: the specialist finished without a successful [[WRITE]] call, so nothing was saved. Do not claim success. Report the failure to the user, and if you retry, require the specialist to emit only the [[WRITE: path]] tag with the complete contents.";
+          }
+          // Record the real outcome so the final guard can see delegated writes.
+          if (specialist?.tools?.includes("WRITE")) {
+            delegatedWriteAttempted = true;
+            if (result.writeCalled) delegatedWriteSucceeded = true;
           }
           const completedStatus = result.ok ? "done" : "failed";
           setLedger((prev) => prev.map((entry) => entry.id === item.id ? { ...entry, status: completedStatus } : entry));
@@ -713,10 +762,16 @@ export default function ZazuPanel() {
           updateMessage(agentMsg.id, { content: "", streaming: true, thinking: renderSteps(steps) });
         }
 
-        // --- find the first tool tag in this turn ---
-        const writeMatch = turn.match(WRITE_RE);
-        const toolMatch = turn.match(TOOL_RE);
-        if (!toolMatch) {
+        // --- one parsed tool call in this turn ---
+        if (turnParsed.type === "error") {
+          errorStreak++;
+          history = [...history, { role: "assistant", content: turn },
+            { role: "user", content: `TOOL ERROR: ${turnParsed.message}\n\nEmit one valid tag on its own line, or deliver your final report.` }];
+          if (errorStreak >= 3) break;
+          continue;
+        }
+        errorStreak = 0;
+        if (turnParsed.type !== "tool") {
           if (delegationResults.length) {
             history = [
               ...history,
@@ -732,7 +787,7 @@ export default function ZazuPanel() {
           break;
         }
 
-        const [, tool, arg] = toolMatch;
+        const { name: tool, arg, body } = turnParsed;
         if (tool === "IMAGE" && imagesGenerated >= MAX_IMAGES_PER_TURN) {
           if (imageRefused) break;
           imageRefused = true;
@@ -746,7 +801,7 @@ export default function ZazuPanel() {
         const toolSig = `${tool}:${arg.replace(/\s+/g, " ").trim().toLowerCase()}`;
         let result;
         try {
-          result = await runTool(tool, arg, writeMatch?.[2] || "");
+          result = await runTool(tool, arg, body || "");
         } catch (err) {
           result = `TOOL ERROR: ${err.message}`;
         }
@@ -785,17 +840,23 @@ export default function ZazuPanel() {
         finalTurn = "I reached the tool-step limit before completing this task. Please narrow the request or ask me to continue.";
       }
 
-      // Verify WRITE was actually called for file creation tasks handled directly by Zazu
+      // Verify a file write actually happened. Zazu is orchestrator-only and
+      // has no WRITE tool, so writes occur inside delegated specialists' loops.
+      // Count the specialist's real outcome, not just Zazu's own steps, and
+      // never claim "I did not write" — that was never Zazu's job.
       if (
         activeAgentRef.current === "zazu" &&
-        /create|write|make|build|html|page|file/i.test(text) &&
-        !steps.some((s) => s.label.startsWith("Saved"))
+        FILE_WRITE_INTENT_RE.test(text) &&
+        !hasSavedWrite(steps) &&
+        !delegatedWriteSucceeded
       ) {
-        finalTurn = "Task not completed: I did not actually write the file. No [[WRITE]] call was made. Please ask again with explicit instructions to write the file contents.";
+        finalTurn = delegatedWriteAttempted
+          ? "No file was written: the delegated specialist did not complete a WRITE call, so nothing was saved. The request was not fulfilled — ask again and I will delegate it with the exact path and contents."
+          : "No file was written. I do not write files directly; file creation is delegated to a specialist. Ask me to create it and I will delegate the task with the exact path and contents.";
       }
 
       // ---- Finalise: strip delegation tags, split briefing / details ----
-      let cleaned = finalTurn.replace(DELEGATE_RE, "").replace(WRITE_RE, "").trim();
+      let cleaned = visibleText(finalTurn);
       let details = "";
       const parts = cleaned.split(DETAILS_RE);
       if (parts.length > 1) {
@@ -862,11 +923,20 @@ export default function ZazuPanel() {
     const engine = settingsRef.current.ttsEngine || "kokoro";
     setStatus("speaking");
     ttsActiveRef.current = true; // mute the mic while he talks
+    const epoch = ++speechEpochRef.current;
+    let finished = false;
+    let safetyTimer;
     const speechDone = () => {
+      if (epoch !== speechEpochRef.current || finished) return;
+      finished = true;
+      clearTimeout(safetyTimer);
       ttsActiveRef.current = false;
       ttsEndedAtRef.current = Date.now();
       setStatus("idle");
     };
+    // A missed onended (paused audio, cancelled utterance) must never leave the
+    // microphone muted forever — that made Zazu appear to stop listening.
+    safetyTimer = setTimeout(speechDone, 30000);
 
     // Kokoro is English-locked; Polish text goes straight to the browser voice.
     if (engine === "kokoro" && !looksPolish(plain)) {
@@ -922,6 +992,12 @@ export default function ZazuPanel() {
   // ---------- Wake-word listener lifecycle ----------
   useEffect(() => {
     if (!wakeArmed) return;
+    // A fresh arm means "listen now": stop any leftover speech and clear the
+    // stale mute/cooldown from the previous turn, and ignore its late onend.
+    stopTts();
+    speechEpochRef.current++;
+    ttsActiveRef.current = false;
+    ttsEndedAtRef.current = 0;
     // Read the preference at arm time; switching it mid-listen takes effect
     // the next time the mic is armed.
     const keepListening = Boolean(loadUiSettings().keepListening);
